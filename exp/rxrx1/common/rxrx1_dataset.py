@@ -142,19 +142,63 @@ def _check_images_exist(records: Sequence, limit: int = 5) -> None:
         )
 
 
+def split_records(
+    split: Dict[str, Any],
+    image_root: Path,
+    split_name: str,
+    *,
+    sample_size: int = DEFAULT_SAMPLE_SIZE,
+) -> List:
+    """取任意 split 的样本记录（供离线评测/检查脚本复用，不构造整个池）。
+
+    ``split_name`` 取 ``common/splits.py::SPLIT_RULES`` 的键：
+    ``"pool"`` / ``"id_test"`` / ``"ood_val"`` / ``"ood_test"``。
+
+    记录里只保留**本实验涉及的类别**（``ind ∪ discovery``），与 loader 的口径一致。
+    标签用与池相同的映射（``0..I-1`` 为 InD，``I..`` 为 discovery），因此
+    ``ood_test`` 只包含目标类的样本——这正是指标需要的口径。
+    """
+    from exp.rxrx1.common.splits import SPLIT_RULES
+
+    if split_name not in SPLIT_RULES:
+        raise ValueError(
+            f"未知 split {split_name!r}；可选 {sorted(SPLIT_RULES)}"
+        )
+    ind_orig = list(split["class_roles"]["ind_original_class_ids"])
+    disc_orig = list(split["class_roles"]["discovery_original_class_ids"])
+    target_orig = ind_orig + disc_orig
+    target_map = {orig: new for new, orig in enumerate(target_orig)}
+
+    meta = load_metadata(image_root)
+    index = split_indices(meta)
+    frame = meta.loc[index[split_name]]
+    frame = frame[frame["sirna_id"].isin(set(target_orig))]
+    return _file_records(frame, _rel_paths(frame), image_root, target_map, None)
+
+
 def build_pool_and_splits(
     *,
     split: Dict[str, Any],
     image_root: Path,
     sample_size: int = DEFAULT_SAMPLE_SIZE,
     verify_files: bool = True,
+    eval_split: str = "id_test",
 ) -> Dict[str, Any]:
     """按冻结的划分文件构造池 / 验证集 / 测试集记录。
 
-    返回一个 dict，含 ``training_pool`` / ``validation_set`` / ``test_set``
-    （均为 ``RxRx1ImageListDataset``，但池的 transform 由 JODA 侧包裹）
-    以及用于填 ``dataset_config`` 的元信息。
+    ``eval_split`` 选择交给 JODA 的 ``test_set`` 是哪一份：
+
+    * ``"id_test"``（默认，实验一）—— 同分布测试集；
+    * ``"ood_test"``（实验二）—— 域偏移测试集（14 个未见实验），
+      对应 design.md 的主指标 ``acc_ood``。
+
+    另一份永远可以离线在 checkpoint 上补算（``common/eval_offline.py``）。
+    验证集固定为 ``ood_val``（4 个未见实验），用于早停/选模型。
     """
+    if eval_split not in ("id_test", "ood_test"):
+        raise ValueError(
+            f"eval_split 只能是 'id_test' 或 'ood_test'，得到 {eval_split!r}"
+        )
     ind_orig: List[int] = list(split["class_roles"]["ind_original_class_ids"])
     disc_orig: List[int] = list(split["class_roles"]["discovery_original_class_ids"])
     target_orig = ind_orig + disc_orig
@@ -229,7 +273,7 @@ def build_pool_and_splits(
     # ind_classes 重建子集，只有 D 类在集合里，"发现新类"才会体现在 avg_acc 上。
     index = split_indices(meta)
     split_frames = {}
-    for name in ("ood_val", "id_test"):
+    for name in ("ood_val", eval_split):
         frame = meta.loc[index[name]]
         frame = frame[frame["sirna_id"].isin(set(target_orig))]
         split_frames[name] = (
@@ -249,7 +293,8 @@ def build_pool_and_splits(
         "label_idx": label_idx,
         "unlabeled_idx": unlabeled_idx,
         "val_records": split_frames["ood_val"][1],
-        "test_records": split_frames["id_test"][1],
+        "test_records": split_frames[eval_split][1],
+        "eval_split": eval_split,
         "ind_orig": ind_orig,
         "disc_orig": disc_orig,
         "target_orig": target_orig,
@@ -298,11 +343,13 @@ def load_rxrx1(
 
     image_root = Path(data_config.get("image_root") or dataset["path"])
     sample_size = int(data_config.get("image_size", DEFAULT_SAMPLE_SIZE))
+    eval_split = str(data_config.get("eval_split", "id_test"))
     built = build_pool_and_splits(
         split=split,
         image_root=image_root,
         sample_size=sample_size,
         verify_files=bool(data_config.get("verify_files", False)),
+        eval_split=eval_split,
     )
 
     ind_orig = built["ind_orig"]
@@ -319,7 +366,16 @@ def load_rxrx1(
             f"即 list(range({num_ind}))），实际得到 {config['ind_classes']}。\n"
             f"真实 sirna_id 应写在划分文件里，而不是 ind_classes。"
         )
-    if list(config.get("far_classes", [])) != [-1]:
+    if not built["far_spec"]:
+        # 无 far-OOD 的划分（实验二的纯 AL、以及 exp1 暂不含 O 的 B/A 族）
+        # 允许 far_classes 配成 []；配成 [-1] 也接受，因为 JODA 的
+        # `data_scenario=standard` 根本不会去构造 near/far 集合。
+        if list(config.get("far_classes", [])) not in ([], [-1]):
+            raise ValueError(
+                f"该划分不含 far-OOD，far_classes 应为 [] 或 [-1]，"
+                f"实际得到 {config.get('far_classes')}。"
+            )
+    elif list(config.get("far_classes", [])) != [-1]:
         raise ValueError(
             f"本 loader 的 far-OOD 标签是 -1，请把 far_classes 配成 [-1]，"
             f"实际得到 {config.get('far_classes')}。"
@@ -354,6 +410,7 @@ def load_rxrx1(
         "far_n_samples": (built["far_spec"] or {}).get("n_samples", 0),
         "split_file": str(split_path),
         "split_name": split["meta"]["name"],
+        "eval_split": built["eval_split"],
         "initial_per_class": built["initial_per_class"],
         "pool_size": len(built["pool_records"]),
         "n_labeled_initial": len(built["label_idx"]),

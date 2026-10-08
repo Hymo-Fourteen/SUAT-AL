@@ -1,0 +1,39 @@
+{
+  "n_samples": 125510,
+  "n_classes": 1139,
+  "n_wells": 62755,
+  "n_experiments": 51,
+  "cell_types": [
+    "HEPG2",
+    "HUVEC",
+    "RPE",
+    "U2OS"
+  ],
+  "split_sizes": {
+    "train": 40612,
+    "id_test": 40612,
+    "val": 9854,
+    "test": 34432
+  },
+  "image_size": [
+    256,
+    256
+  ],
+  "image_mode": "RGB",
+  "rgb_mean_0_1": [
+    0.026,
+    0.065,
+    0.0436
+  ],
+  "rgb_std_0_1": [
+    0.0562,
+    0.0647,
+    0.043
+  ],
+  "per_class_counts": {
+    "min": 94,
+    "max": 492,
+    "mean": 110.19315188762072,
+    "median": 102.0
+  }
+}

@@ -52,6 +52,11 @@ IMAGE_REL_TEMPLATE = "images/{experiment}/Plate{plate}/{well}_s{site}.png"
 SMOKE_N_IND = 6
 SMOKE_N_DISC = 4
 
+# 实验二（纯 AL，无类发现）的冒烟方案：类别数少且**没有** Discovery 类。
+# 类别数取得比 exp1 冒烟多一些，是为了让 1139 类 + 分层初始化这条路径
+# （每类恰好 1 张的遍历）也能被覆盖到，同时池仍小到能在 CPU 上跑。
+SMOKE_PURE_N_IND = 24
+
 
 # --------------------------------------------------------------------------- #
 # metadata
@@ -111,12 +116,25 @@ def make_class_roles(
 
     参数
     ----
-    scheme : ``"B60"`` / ``"B50"`` / ``"A60"`` / ``"smoke"``
+    scheme : ``"B60"`` / ``"B50"`` / ``"A60"`` / ``"smoke"`` / ``"pure"`` /
+        ``"pure_smoke"``
         字母为族（见模块 docstring），数字为百分比。
+        ``pure*`` 是实验二专用：**全部类别都是 InD，没有 Discovery 类**
+        （纯 AL，不做类发现）。
     seed : 随机挑选 treatment 类（``pick="random"``）时使用的种子。
     pick : ``"first"``（按 ``sirna_id`` 连续，论文惯例）或 ``"random"``（稳健性检查）。
     """
-    if scheme == "smoke":
+    if scheme in {"pure", "pure_smoke"}:
+        # 实验二：纯 InD、无类发现。
+        #   pure       -> 全量 1139 类都是 InD
+        #   pure_smoke -> 只取前 SMOKE_PURE_N_IND 个 treatment 类（CPU 可跑）
+        if scheme == "pure":
+            ind = list(range(N_CLASSES))
+        else:
+            ind = TREATMENT_IDS[:SMOKE_PURE_N_IND]
+        disc: List[int] = []
+        family, ratio = scheme, None
+    elif scheme == "smoke":
         # 冒烟方案：类别数极少（远小于 B/A 族），池也相应被裁到这几类，
         # 目的是在 CPU 上分钟级跑通全链路，而非复现论文口径。
         ind = TREATMENT_IDS[:SMOKE_N_IND]
@@ -146,7 +164,7 @@ def make_class_roles(
             ind = sorted(picked + CONTROL_IDS)
         disc = [c for c in range(N_CLASSES) if c not in set(ind)]
 
-    if not disc:
+    if not disc and family not in {"pure", "pure_smoke"}:
         raise ValueError(f"方案 {scheme} 没有留下任何 Discovery 类别")
 
     table = class_table(meta)
