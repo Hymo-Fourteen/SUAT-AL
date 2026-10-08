@@ -111,7 +111,10 @@ def build_config(args) -> dict:
         query_size = args.query_size if args.query_size is not None else n_ind
         num_epochs = args.num_epochs if args.num_epochs is not None else 30
         num_workers = args.num_workers if args.num_workers is not None else 8
-        batch_size = 64
+        # ★ batch 必须 <=32：本机 /dev/shm 仅 2.0 GB，worker 经共享内存传 batch。
+        #   batch=64 时 训练+验证 两个 loader 峰值 ≈1.6 GB，几轮后耗尽 → SIGBUS。
+        #   32 时 ≈0.8 GB，实测可稳定跑完（见 notes.md §5 第 11 条）。
+        batch_size = 32
         eval_frequency = 5
 
     tag = args.tag or f"exp2_{args.method.lower()}_{'smoke' if args.smoke else 'main'}_s{args.seed}"
@@ -161,6 +164,13 @@ def build_config(args) -> dict:
     }
 
     training_config = {
+        # ★ 必须与 experiment_config 保持一致：
+        #   真实派发读 experiment_config["method_type"]（AbstractCycles.py:62、
+        #   pytorch_engine.py:59/228），但训练循环会把两张表合并成 full_config
+        #   （start_active_learning.py:59-60）并写进 arg_config.json —— 而
+        #   training_config.method_type 的默认值是 "lloss"，会遮蔽正确值，
+        #   导致结果被误记为 lloss 方法。两处都写死即可。
+        "method_type": METHODS[args.method],
         "model": args.model,
         "pretrained": bool(args.pretrained),
         "pretrained_backbone": False,
@@ -254,6 +264,14 @@ def main() -> int:
     env["PYTHONPATH"] = str(JODA_DIR / "src")
     if args.device == "cpu":
         env["CUDA_VISIBLE_DEVICES"] = ""
+
+    # 注：本机 /dev/shm 只有 2.0 GB，而 DataLoader worker 靠它把 batch 传给主进程
+    # （batch=64 时 3x256x256 float32 = 786 KB/样本 → 64x768KB ≈ 50 MB/批，
+    #  workers=8 x prefetch 2 = 786 MB/loader；训练与验证两个 loader 同时活着
+    #  ≈ 1.6 GB，几轮后耗尽 → worker 被 SIGBUS 杀死）。
+    # 不能改用 torch 的 file_system 共享策略：它把共享张量写到根目录下的
+    # /torch_<pid>_* 文件，而容器里 / 不可写。
+    # ⇒ 只能用 batch_size 把占用降到安全区间（见 build_config 的 batch_size 注释）。
 
     cmd = [
         sys.executable,

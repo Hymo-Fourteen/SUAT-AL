@@ -216,6 +216,34 @@ JODA 的组合顺序是 **`train_tf(eval_tf(img))`**（`TransformSubset` 包在
 | 8 | JODA 的 `cosine` 硬编码 `T_max=200` 且每 epoch step | 30 epoch 下 LR 几乎不衰减 | 改用 `MultiStep` + milestones |
 | 9 | `eval_frequencey` 触发时会**同时评估训练集与验证集** | I/O 翻倍 | 正式配置用 5，不要太小 |
 | 10 | 离线评估若固定按 `Resnet18T` 建模型 | `Resnet18FL` 的 checkpoint 会**静默加载失败得到随机模型** | `common/eval_offline.py` 从 `arg_config.json` 读回 `model` 名重建，并对「缺失键过半」显式报错 |
+| 11 | **`/dev/shm` 只有 2.0 GB**，DataLoader worker 靠它传 batch | `workers=8` + `batch=64` 时（786 KB/样本 → 50 MB/批 × 8 workers × prefetch 2 = 786 MB/loader；**训练+验证两个 loader** 合计 ≈1.6 GB）几轮后耗尽 → **`Bus error` 杀死 worker** | `batch_size` 必须 **≤32**（占用减半到 ≈0.8 GB）。冒烟默认 `workers=0`（单进程不走共享内存）所以从不暴露此问题 |
+| 12 | 想绕开 #11 改用 torch 的 `file_system` 共享策略 | **更糟**：该策略把共享张量写成**根目录**下的 `/torch_<pid>_*`，而容器里 `/` **不可写**（`Permission denied`）→ `unable to write to file </torch_...>: No space left on device` | 本机此路不通，只能靠调 `batch_size`。同理 `TMPDIR` 也无效（路径写死在 `/`） |
+| 13 | 用扫描 `/dev/shm` 目录来测共享内存占用 | **测不到**：本机 torch 用 `memfd_create`，对象不出现在 `/dev/shm` 里，`os.scandir` 求和恒等于基线值 → 会得出「合成数据没事」的**错误结论** | 判断依据要用「失败/成功的边界」+ 进程 RSS，而不是扫目录 |
+
+### 5.1 结果被误记为别的方法（`method_type` 被默认值遮蔽）
+
+**现象**：`arg_config.json` 里记录 `"method_type": "lloss"`，但实际跑的是 Random。
+
+**根因**：`training_config.method_type` 的默认值是 `"lloss"`
+（`Config/config_dataclass.py:143`）。训练循环把两张表合并：
+
+```python
+full_config = config.experiment_config.copy()   # method_type = "Random"
+full_config.update(config.training_config)      # ← 被 "lloss" 覆盖
+write_json(experiment_path, "arg_config.json", full_config2)
+```
+
+（`start_active_learning.py:59-65`）
+
+**关键澄清**：**真实派发读的是 `experiment_config["method_type"]`**，
+共 3 处：`active_learning_cycles/AbstractCycles.py:62`、
+`model_operations/pytorch/pytorch_engine.py:59` 与 `:228`。
+所以**方法本身是跑对的**，错的只是落盘的记录 —— 但这足以让结果
+**不可复现/被误归因**。
+
+**处理**：`run.py` 把 `method_type` **同时写进** `experiment_config` 与
+`training_config`，使合并视图与记录一致（已在 `arg_config.json` 上验收）。
+
 
 ---
 
@@ -292,6 +320,35 @@ python exp/rxrx1/common/eval_offline.py --exp .../exp2_random_smoke_s0
 #   joda_test_acc 与离线 ood_acc 逐轮完全一致 (0.0804/0.1354/0.0804) ✅
 #   同时得到 id_acc / gen_gap / worst_celltype / f1_macro ✅
 ```
+
+### 9.1 正式实验（seed 0）首次启动 —— 踩坑与验收
+
+首次以正式参数启动**连续失败两次**，定位过程如下（完整内容见 §5 的 #11–#13）：
+
+| 尝试 | 现象 | 结论 |
+|---|---|---|
+| ① `workers=8` `batch=64` | 第 3 个 epoch 起 `Bus error`，worker 被杀 | `/dev/shm` 2.0 GB 被两个 loader 耗尽 |
+| ② 加 `file_system` 共享策略 | `unable to write to file </torch_...>: No space left on device` | 该策略写**根目录**，本机 `/` 不可写 → 此路不通，已撤销 |
+| ③ `workers=8` `batch=32` | **0 Bus error / 0 Traceback** | ✅ 可用配置 |
+
+③ 的实测验收数据：
+
+```
+batch_size = 32   num_workers = 8          （arg_config.json 已确认）
+cycle 0：30/30 epoch 用 2 分 07 秒（3.0 s/epoch）
+val acc = 0.002639   （随机基线 1/1139 = 0.000878 → 3.0× 随机）
+loss    = 1.274      （均匀分布为 ln 1139 = 7.04 → 确实在学）
+arg_config.json: method_type = Random       （§5.1 的修复已生效）
+```
+
+> 按 cycle 0 外推：训练量随标注集线性增长（1139 → 10251），
+> 全程约 **1.5–1.6 h/seed**。
+>
+> 本次在 cycle 1 期间按用户要求**手动停止**（`kill -TERM` 到
+> `setsid` 建立的进程组），不完整的产物已清理，未产出正式结果。
+> 重跑前请确认 `results/` 下没有同名残留目录
+> —— 否则会撞上 §5 第 7 条（`os.rename` 掩盖真实错误）。
+
 
 ---
 

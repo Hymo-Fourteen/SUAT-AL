@@ -119,7 +119,7 @@ effect 下的可迁移性」。论文没有覆盖这一设定，因此本实验�
 | 增强 | 随机 90° 旋转 + 水平翻转 | 细胞显微图旋转不变；无插值不污染 |
 | 预训练 | ImageNet（离线权重） | 小预算下至关重要 |
 | 优化器 | Adam，lr 1e-3，wd 1e-5 | 对齐 WILDS |
-| batch size | 64 | — |
+| batch size | 32 | 本机 `/dev/shm` 只有 2.0 GB，DataLoader worker 靠它把 batch 传给主进程；64 时「训练+验证」两个 loader 峰值 ≈1.6 GB，跑几轮后耗尽 → worker 被 `Bus error` 杀死。改用 torch 的 `file_system` 共享策略也无效（它写根目录 `/torch_*`，容器里 `/` 不可写）。详见 `notes.md` §5 #11–#13 |
 | epochs | 30 / 轮 | 固定 epoch（`early_stopping: none`）保证各方法训练量一致 |
 | 调度器 | `MultiStep`，milestones=[18, 26]，γ=0.1 | JODA 的 cosine 硬编码 `T_max=200`，30 epoch 下几乎不衰减 |
 | 评估频率 | 每 5 epoch 评 val | 降低 I/O |
