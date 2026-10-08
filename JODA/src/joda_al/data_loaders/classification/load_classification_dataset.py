@@ -615,21 +615,10 @@ def get_training_transformations_classification(dataset_name):
         "rxrx1-ta": RXRX1_TRAIN_TRANSFORM,
     }
     trans = _lookup_dataset_transform(dataset_name, trans_map)
-    # RxRx1-WILDS: 基础预处理已烘焙进 Dataset, 这里只追加增强。
-    # 增强作用于已标准化的 tensor（torch.rot90 / RandomHorizontalFlip 对 tensor 的
-    # 几何效果与对 PIL 完全一致），等价于 WILDS 的「先增强 PIL 再 ToTensor+实例标准化」。
-    if trans is None and dataset_name.startswith("rxrx1"):
-        trans = T.Compose([RandomRot90(p=1.0), T.RandomHorizontalFlip(p=0.5)])
     return {"transform":trans,"transforms": None}
 
 
 def get_eval_transformations_classification(dataset_name):
-    # RxRx1-WILDS: 基础预处理(ToTensor + 逐图实例标准化)已烘焙进 RxRx1Dataset.__getitem__。
-    # 这里必须返回 None：JODA 的组合顺序是 train_tf(eval_tf(img))，
-    # 若此处再放 ToTensor/标准化，会导致标准化被应用两次。
-    if dataset_name.startswith("rxrx1"):
-        return {"transform": None}
-
     plankton_eval_transform = T.Compose([
         T.Grayscale(num_output_channels=3),
         SquarePadResize(64, fill=255),
