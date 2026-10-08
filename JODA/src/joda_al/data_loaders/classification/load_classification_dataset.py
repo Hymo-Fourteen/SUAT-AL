@@ -13,6 +13,7 @@ from joda_al.data_loaders.classification.classic_dataset import Cacheable_Places
     Cacheable_Places365_Limited, MNISTt2, Places365_ImageListDatset, UnbalancedCIFAR100
 from joda_al.data_loaders.classification.tiny_imagenet_dataloader import load_tinyimagenet_pool, \
     TinyImageNet_train
+from joda_al.data_loaders.classification.rxrx1_data_loader import load_rxrx1, RandomRot90
 from joda_al.defintions import DataUpdateScenario
 from joda_al.data_loaders.classification.ood_detection_datasets import AlteredDataset, NoiseDataset, \
     OpenOODDataset, OODDataset
@@ -38,6 +39,9 @@ def load_classification_dataset(dataset, config, order=1) -> Tuple[Dataset, List
         "cifar10": load_cifar10,
         "fashionmnist": load_fashionmnist,
         "svhn": load_svhn,
+        # RxRx1-WILDS: 1139 类细胞形态分类, 基础预处理(ToTensor+逐图实例标准化)
+        # 已烘焙进 RxRx1Dataset, 此处只负责划分与初始集。
+        "rxrx1": load_rxrx1,
     }
     dataset_comb_name = f'{dataset["name"]}-{dataset["dataset_scenario"]}'
     for key in dataset_factory:
@@ -476,10 +480,21 @@ def get_training_transformations_classification(dataset_name):
         "TinyImageNet-be": T.Compose([T.RandomHorizontalFlip(), T.RandomResizedCrop(size=64)]),
     }
     trans=trans_map.get(dataset_name, None)
+    # RxRx1-WILDS: 基础预处理已烘焙进 Dataset, 这里只追加增强。
+    # 增强作用于已标准化的 tensor（torch.rot90 / RandomHorizontalFlip 对 tensor 的
+    # 几何效果与对 PIL 完全一致），等价于 WILDS 的「先增强 PIL 再 ToTensor+实例标准化」。
+    if trans is None and dataset_name.startswith("rxrx1"):
+        trans = T.Compose([RandomRot90(p=1.0), T.RandomHorizontalFlip(p=0.5)])
     return {"transform":trans,"transforms": None}
 
 
 def get_eval_transformations_classification(dataset_name):
+    # RxRx1-WILDS: 基础预处理(ToTensor + 逐图实例标准化)已烘焙进 RxRx1Dataset.__getitem__。
+    # 这里必须返回 None：JODA 的组合顺序是 train_tf(eval_tf(img))，
+    # 若此处再放 ToTensor/标准化，会导致标准化被应用两次。
+    if dataset_name.startswith("rxrx1"):
+        return {"transform": None}
+
     trans_map = {
         "A2D2l": T.Resize((144, 240)),
         "A2D2m": T.Resize((72, 120)),
@@ -526,6 +541,7 @@ def set_feature_size(feature_sizes_no_max, feature_size_resnet,feature_sizes_vgg
         "Resnet18T": feature_size_resnet,
         "Resnet34T": feature_size_resnet,
         "Resnet18F": feature_size_resnet,
+        "Resnet18FL": feature_size_resnet,   # torchvision 风格 backbone + 单层线性头
         "Resnet34F": feature_size_resnet,
         "Resnet50": feature_sizes_no_max,
         "Resnet50T": feature_sizes_no_max,

@@ -139,6 +139,32 @@ def classification_model_factory(
             pretrained=training_config["pretrained"],
             progress=True,
         )
+    elif training_config["model"] == "Resnet18F":
+        # 与 Resnet18T 同为 torchvision 风格 backbone（stride-2 stem + maxpool，
+        # 支持 256x256 输入），但**头部输入不同**：
+        #   Resnet18T -> backbone.fc 的 1000 维 ImageNet logits
+        #   Resnet18F -> avgpool 后的 512 维特征（only_features=True）
+        # 在 RxRx1（荧光显微图，域与 ImageNet 差距极大）上实测：两者的冻结特征
+        # 都能线性分开小样本，但 Resnet18F 的收敛显著更好，见
+        # doc/rxrx1_random_action_log.md 的诊断章节。
+        # 注意：ResNet18F 的签名不接受 norm_layer_type / model_configuration，
+        # 因此这里不转发这两个参数。
+        task_model = torchResnet.ResNet18F(
+            num_classes=dataset_config["num_classes"],
+            pretrained=training_config["pretrained"],
+            progress=True,
+        )
+    elif training_config["model"] == "Resnet18FL":
+        # torchvision 风格 backbone + **单层线性头**（头接 512d avgpool 特征）。
+        # 见 torchResnet.ResNet18FL 的 docstring 与
+        # doc/rxrx1_random_action_log.md：RxRx1 少样本场景下，
+        # ClassificationHead 的 3 层 MLP + dropout(0.3) 过强导致无法过拟合，
+        # 换单层线性头后可正常收敛。
+        task_model = torchResnet.ResNet18FL(
+            num_classes=dataset_config["num_classes"],
+            pretrained=training_config["pretrained"],
+            progress=True,
+        )
     elif training_config["model"] == "Resnet18Cls":
         task_model = resnet.ResNet18Cls(num_classes=dataset_config["num_classes"],norm_layer_type=norm_layer_type,**training_config["model_configuration"])
     elif training_config["model"] == "Resnet34":

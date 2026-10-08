@@ -503,6 +503,55 @@ def ResNet18F(num_classes = 10, use_softmax=False, pretrained=True, progress=Tru
     return ResNetCls(resnet, cls)
 
 
+class LinearHead(nn.Module):
+    """单层线性分类头。
+
+    与 `ClassificationHead` 保持相同构造签名 `(in_layers, num_classes, use_softmax)`，
+    以便直接替换使用；区别是**不含中间层与 dropout**。
+
+    动机（RxRx1 实测，见 doc/rxrx1_random_action_log.md 诊断章节）：
+    `ClassificationHead` 是 3 层 MLP 且每层前都加 `F.dropout(p=0.3)`。
+    在「少样本 / 需要记住训练集」的主动学习场景下，该正则过强，导致模型
+    无法过拟合 128 张样本（train_acc 仅 0.17~0.28）；换成单层线性头后
+    同样数据同样步数可达 train_acc = 1.0。
+    """
+
+    def __init__(self, in_layers, num_classes=10, softmax=False):
+        super(LinearHead, self).__init__()
+        self.linear = nn.Linear(in_layers, num_classes)
+        self.use_softmax = softmax
+        self.mc_dropout_active = False
+
+    def get_do_status(self):
+        return self.training
+
+    def forward(self, x):
+        x = self.linear(x)
+        if self.use_softmax:
+            x = F.softmax(x, -1)
+        return x
+
+
+def ResNet18FL(num_classes=10, use_softmax=False, pretrained=True, progress=True):
+    """torchvision 风格 ResNet18 + **单层线性头**。
+
+    与 `ResNet18F` 唯一的区别是头部：
+      ResNet18F  -> ClassificationHead(512) : 512 -> 256 -> 128 -> C，3x dropout(0.3)
+      ResNet18FL -> LinearHead(512)         : 512 -> C
+    backbone 均为 torchvision 风格（stride-2 stem + maxpool），支持 256x256 输入。
+
+    RxRx1 实测（8 类 x 16 张过拟合测试，baseline acc=0.125）：
+      ResNet18T  (头接 1000d ImageNet logits, MLP)  0.28  ❌
+      ResNet18F  (头接 512d 特征, MLP+dropout)      0.17  ❌
+      ResNet18FL (头接 512d 特征, 单层线性)          待测
+      torchvision 原生 + nn.Linear(512, C)          1.00  ✅
+    """
+    resnet = _resnet("resnet18", BasicBlock, [2, 2, 2, 2],
+                     pretrained=pretrained, progress=progress, only_features=True)
+    cls = LinearHead(512, num_classes, use_softmax)
+    return ResNetCls(resnet, cls)
+
+
 def ResNet18base(num_classes = 10, use_softmax=False, pretrained=True,progress=True,only_features=False):
     resnet = _resnet("resnet18", BasicBlock, [2, 2, 2, 2], pretrained=pretrained, progress=progress,only_features=only_features)
     return resnet

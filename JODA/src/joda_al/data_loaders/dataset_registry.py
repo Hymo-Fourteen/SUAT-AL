@@ -150,3 +150,8 @@ ALL_DATASETS = ["svhn","svhn-ll",'cifar10',"cifar10-ll",'cifar10-test',"cifar10-
                 "A2D2ER2", "A2D2NR2", "cityscapesNm2","GTAVSmE2","GTAVSmE3",
                 "A2D2NR3","A2D2BNR","Kitti","TinyImageNet","TinyImageNet-ta","TinyImageNet-be", "NuScenes"]+A2D2_DATASETS_CLS+DETECTION2d_DATASETS+DATASETS_CLS+DATASETS_SEM_SEG
 ALL_DATASETS +=GTA_V_STREETS_DATASETS
+
+# RxRx1-WILDS（细胞显微图像, 1139 类, 强 batch effect）
+# 变体: rxrx1 = 完整池; rxrx1-ta = 别名; rxrx1-test = 小池快速验证
+# 实现在 data_loaders/classification/rxrx1_data_loader.py
+ALL_DATASETS += ["rxrx1", "rxrx1-ta", "rxrx1-test"]
