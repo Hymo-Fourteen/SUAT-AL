@@ -1,7 +1,7 @@
 """RxRx1-WILDS 数据集探索脚本.
 
 用法:
-    conda run -n joda python scripts/explore_rxrx1.py
+    conda run -n joda python exp/rxrx1/common/explore.py
 """
 import json
 import os
@@ -12,7 +12,8 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 
-ROOT = Path(__file__).resolve().parents[1]
+# exp/rxrx1/common/explore.py -> 仓库根（parents[3]=root）
+ROOT = Path(__file__).resolve().parents[3]
 DATA_DIR = ROOT / "data" / "wilds" / "rxrx1_v1.0"
 META = DATA_DIR / "metadata.csv"
 

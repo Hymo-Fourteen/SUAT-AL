@@ -477,6 +477,11 @@ rxrx1_eval_transform = T.Compose([
 
 ## 2.12 far-OOD 实现方案（3 选 1）
 
+> 📌 **本节后续的深化与决策已移到 [`远OOD讨论记录.md`](远OOD讨论记录.md)**：
+> 那里定义了「O 的难度」的可计算判据（四层预检 L1–L4）、为什么核心指标是
+> `O vs D`、以及 MNIST 的“通道捷径”隐忧。**新的 far-OOD 讨论请写进那份文件**，
+> 本节的 F1/F2/F3 三方案对比保留作为背景。
+
 
 | 方案                                         | 做法                                                                                                          | 归一化一致性                                                                                          | 需要下载                                         | 评价                                                             |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ---------------------------------------------------------------- |
@@ -863,7 +868,7 @@ name_list, module_list = iterate_module(child_name, child_module, name_list, mod
 | N1 | **`sigmoids` 未调优** | 现用 cifar100 那套 `{AdaptiveAvgPool2d-1: 50, Sequential-3: 10, Sequential-2: 1, Sequential-1: 0.005}`。它是 `get_layer_output_nac` 里对层层输出做 `sigmoid(·, sig_alpha)` 的缩放系数，直接影响 SA 特征与 SISOMe 排序。建议在消融里加一档（或先小规模扫一次） |
 | N2 | **GPU 未修复前只能 CPU** | 冒烟规模下 CPU 完全够用；主实验 72 run 必须等 §2.19.2 修好 |
 | N3 | Stage 1：F1 far-OOD | MNIST→PNG（或其它外部目录），用 `make_splits.py --far-ood dir --far-root <路径> --far-n <数量>` 重新生成 B/A 族划分 |
-| N4 | memmap / 图片缓存 | `num_workers=8` 时 PNG 解码是瓶颈（协议 §3.5 已注明） |
+| N4 | ✅ memmap 已接入（2026-10-09） | loader `use_memmap`（§2.29）；吞吐 memmap≈1960 vs PNG≈1154 img/s（8w,batch32，温热） |
 | N5 | `SisomQuery.query` 里 `input_size` 硬编码 `(1,3,32,32)` | 非 Joda 路径；若以后用 SISOM 基线需改 |
 | N6 | 主实验 matrix + `run_matrix.py` | 见 `protocol.md` §5（6 方法 × 2 方案 × 2 OOD × 3 seeds） |
 | N7 | `common/eval_offline.py` | 算严格版 `acc_target`（未发现类按 0 计）、`gen_gap`、`acc_worst_celltype` |
@@ -876,19 +881,24 @@ name_list, module_list = iterate_module(child_name, child_module, name_list, mod
 exp/rxrx1/
 ├── README.md                     伞文档
 ├── common/
+│   ├── memmap.py                 预解码缓存构建/校验 + 读取 API（find_cache/MemmapCache）
 │   ├── splits.py                 类别角色 + WILDS 切分 + 冻结 JSON（不依赖 joda_al）
 │   ├── transforms.py             InstanceStandardize / Rotate90 / TRAIN_TRANSFORM / EVAL_TRANSFORM
-│   ├── rxrx1_dataset.py          RxRx1ImageListDataset + build_pool_and_splits + load_rxrx1
+│   ├── rxrx1_dataset.py          RxRx1ImageListDataset（memmap 接入）+ build_pool_and_splits + load_rxrx1
+│   ├── eval_offline.py           离线补算 ood_test / gen_gap / worst_celltype（memmap + 头部维度推断）
+│   ├── benchmark.py / explore.py 性能基准 / 数据探索（已修 ROOT 路径）
+│   ├── diagnostics/             诊断脚本（含 check_joda_greedy_equiv.py：选样打分向量化对拍，§2.33）
 │   └── __init__.py
 └── exp1_osal/
     ├── protocol.md               规范协议（给人看）
     ├── notes.md                  本文件（给 AI / 保全信息）
     ├── configs/
-    │   ├── exp1_smoke.yml        冒烟配置
+    │   ├── README.md             配置目录说明（无 yml，见 §2.28）
     │   └── splits/               smoke_s0 / B60_s0 / B50_s0 / A60_s0（已冻结）
     ├── scripts/
+    │   ├── run.py                ★ 统一启动（程序化配置，见 §2.28）
     │   ├── check_env.py          环境+GPU+数据自检
-    │   ├── check_data.py         数据链路自检（20 项断言）
+    │   ├── check_data.py         数据链路自检（20 项断言 + memmap 段）
     │   └── make_splits.py        生成/冻结划分
     └── results/                  被 .gitignore 忽略（保留 .gitkeep）
 
@@ -907,3 +917,496 @@ JODA/src/joda_al/data_loaders/classification/rxrx1_data_loader.py   薄适配器
 （B/A 族目前 `far_ood: null`，等 F1 就绪后重跑 `make_splits.py --far-ood dir ...` 填入。）
 
 ---
+
+## 2.26 v0.2 协议修订的技术依据（2026-10-09）
+
+> 本节存放**从 `protocol.md` 撤出的证据与论证**（协议只保留结论）。
+> far-OOD 专题的论证在 [`远OOD讨论记录.md`](远OOD讨论记录.md)，不在此重复。
+
+### 2.26.1 换模型：`Resnet18T` → `Resnet18FL`【实测】
+
+用 B60 的真实初始标注集（**3,480 张 / 696 类**，纯 CE，无增强，batch 32）：
+
+| epoch | `Resnet18T` loss | train_acc | `Resnet18FL` loss | train_acc |
+|---|---|---|---|---|
+| 1 | 6.5964 | 0.0012 | 7.1125 | 0.0006 |
+| 4 | 6.5518 | 0.0006 | 6.4764 | 0.0012 |
+| 8 | 6.5499 | 0.0009 | 6.2739 | 0.0023 |
+| 12 | **6.5483** | 0.0012 | **5.9490** | 0.0032 |
+
+均匀分布为 $\ln 696 = 6.5453$ ⇒ **`Resnet18T` 的 loss 在 1,308 次迭代后纹丝不动**，
+train_acc 恒等于 $1/696$。`Resnet18FL` 则单调下降。
+
+**根因**（`torchResnet.py:257-266`）：
+
+```python
+outf = torch.flatten(self.avgpool(out4), 1)          # 512 维特征
+x = self.fc(outf) if not self.only_features else outf
+return x, outf, [out1, out2, out3, out4]             # ← 头部拿的是 x
+```
+
+| 模型 | 头部输入 | 头部结构 |
+|---|---|---|
+| `Resnet18T` | **1000 维 ImageNet logits** | `ClassificationHead(1000)`：1000→256→128→C，**dropout(0.3) × 3** |
+| `Resnet18FL` | **512 维 avgpool 特征** | `LinearHead(512)`：512→C（单层线性） |
+
+**为什么换头是安全的**（用 JODA 自己的 `get_model_layers(mode="nac")` 核实）：
+
+```
+Resnet18T  nac = [Sequential-1..4, AdaptiveAvgPool2d-1, Linear-1..4]
+Resnet18FL nac = [Sequential-1..4, AdaptiveAvgPool2d-1, Linear-1..2]
+两者均完整命中硬编码 layer_selection (Joda_logic.py:760) 的全部 5 项 ✔
+```
+
+唯一差别是头部 `Linear` 的个数，而 `Linear-*` 在 `use_nac=True` 时被 `build_database` 跳过
+⇒ **SISOMe / energy / NAC 机制不受任何影响。**
+
+> 另：`torchResnet.py` 里的这套 ResNet 类**不在原 JODA 仓库中**（用户确认是当时为跑通 JODA 所写），
+> 因此可改；换头不构成对 JODA 的偏离。
+>
+> 附：`ResNet18M` / `ResNet34M` 里参数名写成 `skip_max_poo`（漏了 `l`），
+> 实测 `TypeError: unexpected keyword argument 'skip_max_poo'` ⇒ **这两个函数是死代码**。
+
+### 2.26.2 batch size 64 → 32（容器硬约束）
+
+本机 **`/dev/shm` 仅 2.0 GB**，DataLoader worker 靠它把 batch 传给主进程。
+RxRx1 样本 786 KB；`workers=8` + `batch=64` 时单 loader 786 MB，
+「训练 + 验证」两个 loader 峰值 ≈1.6 GB → 几轮后耗尽 → worker 被 **`Bus error`** 杀死。
+
+弯路（已撤销）：改用 torch 的 `file_system` 共享策略**更糟** —— 它把共享张量写成
+**根目录**下的 `/torch_<pid>_*`，而容器里 `/` **不可写**（`Permission denied`）。
+（另一个坑：本机 torch 用 `memfd_create`，扫 `/dev/shm` 目录**测不到**占用。）
+
+### 2.26.3 E1-2 的 bug 与修复【实测】
+
+**问题**：`loss_func: CrossEntropy` 在标注池含 far-OOD 后报
+`IndexError: Target -1 is out of bounds`。
+
+**原因**（`model_operations/pytorch/operations.py:30-33` 的派发）：
+
+```python
+if loss_func in ["OODCrossEntropy","OpenCrossEntropy","OutlierExposure","EnergyExposure"]:
+    train_step = ...train_step_OpenSet      # 4 元组契约，自带掩码
+else:
+    train_step = ...train_step              # 原生 (scores, labels)
+```
+
+`CrossEntropy` 落到 `else` → `ClassificationHandler.py:182` 的 `criterion(scores, labels)`
+**不掩码 `label == -1`**。而 `label == -1` 在标注池里**必然出现**
+（冒烟实测：cycle 0 就有 171 张 O 被选入）。
+
+**修复**：`loss_func: OutlierExposure` + **`lambda_oe: 0.0`**
+（`loss_functions.py:338` 的 `loss += lambda_oe * loss_oe` 自然归零），
+且它走 `train_step_OpenSet` 路径，掩码正确。
+
+**受控实测**（固定种子、同一模型/输入，标签 `[0,1,2,-1]`）：
+
+```
+手工纯 CE（InD 上）        = 2.566060
+lambda_oe=0.0  ->  loss    = 2.566060    逐位一致 ✔
+lambda_oe=0.5  ->  loss    = 3.402969    差值 0.836909 = 0.5 × 1.673818 ✔
+参与训练的标签              = [0, 1, 2]    <- -1 已被掩码剔除，不报错
+```
+
+> 另：`OutlierExposure.forward` 的 `inD_indices = (labels >= 0) & (labels < num_classes)`
+> 排除了 `label >= num_classes` ⇒ **已被标注但尚未提升的 D 类样本对训练损失零贡献**
+> （既不进 CE 也不进 OE）。这是设计意图，但意味着训练信号比表面看起来更薄。
+
+### 2.26.4 H1 → H1′ 的论证
+
+见 [`远OOD讨论记录.md`](远OOD讨论记录.md) §11（为什么不能去掉 O）与 §12（H1 纳入 OOD 的根本意义）。
+
+### 2.26.5 本机环境实测结果
+
+| 项 | 结果 |
+|---|---|
+| conda env | `joda`（Python 3.10.20） |
+| torch / torchvision | 2.7.1+cu128 / 0.22.1+cu128 |
+| GPU | NVIDIA H100 80GB HBM3，`sm_90`，matmul 通过 |
+| `check_env.py` | 16 通过 / 1 警告 / 1 失败 —— `torchmetrics`、`pyro` 在 JODA 源码**零引用**（僵尸依赖，可忽略） |
+| `check_data.py` | **20/20 断言全过** |
+| 冒烟 | **EXIT=0，4m34s，0 ERROR / 0 Traceback**；OSDAL 机制全部成立（c0 跳过过滤、c1 阈值 -2.083、precision 0.145→1.0、类提升链、缩放因子 $I/(I+D)$ 精确） |
+
+> ⚠️ §2.19.2 记的 GPU 掉卡问题是**另一台机器**的；本机 H100 健康。
+
+---
+
+## 2.27 前置阶段①：修模型（Resnet18T → Resnet18FL）+ 冒烟重跑（2026-10-09）
+
+**清点**：
+- `Resnet18FL` 本体与注册点（`model_utils.py:157`、`load_classification_dataset.py:685`）此前已就绪（exp2 工作已并入）。
+- 旧配置 `configs/exp1_smoke.yml` 写的是 `Resnet18T` + `/home/yuxuan/...` 路径（本机无此目录）→ 已废弃（§2.28）。
+- `rxrx1_dataset.feature_sizes()` 缺 `"Resnet18FL"` 键（将来跑 lloss 会 KeyError）→ **已补**。
+- ⚠️ 历史真相：`results/smoke_joda_rxrx1/`（2026-10-09 04:37）其实已用 Resnet18FL 跑过，但**中途被中断**（无 stats 行、无 scenario 文件，日志停在 “Finding top coverage samples..”），仅作留档。
+
+**冒烟重跑**（`exp1_joda_smoke_s0`；GPU；全程 ≈5 min 46 s；`exit=0`）：
+
+| | c0（12 标注） | c1（212，含 198 噪声） | c2（412，10 类全 InD） |
+|---|---|---|---|
+| train loss（float 行） | 1.944 → 0.299 | 3.604 → 2.045 | 3.941 → 3.355 |
+| val loss（tensor 行，含 D 类未掩码） | 2.361 → 7.381 | 184 → 627（头部未覆盖 D，见下） | — |
+| test_acc（InD） | **0.19697** | 0.17677 | 0.16970 |
+| test_avg_acc | 0.11818 = 0.6×0.19697 ✔ | 0.10606 = 0.6×0.17677 ✔ | 0.16970 = 1.0× ✔ |
+
+> 日志两行 loss 的**真实含义**（读码 `operations.py:309-315`）：`gl_info(loss)` 打**训练**
+> loss（float），`gl_info(val_loss)` 打**验证** loss（tensor，且重复打两遍）。
+> val loss 很大且上升是因为 **val 集含未覆盖的 D 类（label≥num_classes）而 loss 无掩码**——
+> 不是模型坏了的信号；判断模型看 train loss 与 val_acc 曲线。
+
+机制日志（与 10-04 冒烟一致）：
+- c0 `OOD threshold omitted`（labeled 池无 far-OOD）→ 过滤按论文跳过 ✔
+- c0 `Selection Precision: 0.01`（纯噪声被大量选中）；c1 `Optimal threshold: -4.9336`、
+  `candidates 316/318`、`Selection Precision: 1.0` ✔
+- c1 末 `New classes: [9, 8, 6, 7]`、`remaining Near classes: []`（4 个 D 类全部提升）✔
+
+**验收①解读**：train loss 从 ln(6)=1.792 降到 0.299（c0 已能记住 12 张标注样本），
+头部不再卡在均匀分布；但冒烟规模太小，`test_acc` 0.197 vs 随机 0.167 只小幅超出 →
+**真正的收敛判据用前置阶段③（B60 全量）**。
+
+## 2.28 前置阶段②：可复现启动 `run.py`（2026-10-09）
+
+| 文件 | 动作 |
+|---|---|
+| `exp/rxrx1/exp1_osal/scripts/run.py` | 🆕 程序化构建完整 JODA 配置（smoke / B60 / B50 / A60），CLI 覆盖，`--dry-run`，防重跑护栏 |
+| `configs/exp1_smoke.yml` | ❌ `git rm` 移除（理由同 exp2：`ind_classes` 必须从划分文件派生；路径必须仓库相对；危险默认值集中显式覆盖） |
+| `configs/README.md` | 🆕 用法 / 划分字段 / 命令示例 |
+
+```bash
+# 冒烟（≈6 min GPU）
+python exp/rxrx1/exp1_osal/scripts/run.py --smoke --method Joda
+
+# 正式（B60；far-OOD 由划分文件决定）
+python exp/rxrx1/exp1_osal/scripts/run.py --scheme B60 --seed 0
+
+# 2×2 对照臂开关
+python exp/rxrx1/exp1_osal/scripts/run.py --scheme B60 --no-filter
+python exp/rxrx1/exp1_osal/scripts/run.py --scheme B60 --lambda-oe 0.0
+```
+
+**设计要点**：
+- 路径仓库根相对；解析后写 `results/<tag>/config.resolved.yml`（含 `_meta`：划分 / far-OOD / 开关）与 `config.for_joda.yml`（去掉 `_meta` 后交给 JODA）；
+- `ind_classes` 从 `splits/*.json` 派生并与 `meta.counts.I` 交叉校验；
+- `method_type` 同时写两张表（防默认值 `lloss` 遮蔽记录，exp2 §5.1）；
+- 预检护栏：`batch_size ≤ L0`、已有真实产物时中止（`--force` 改名备份）；仅 dry-run 留下的配置不算“跑过”；
+- `--memmap auto|on|off` → `data_config.use_memmap`；2×2 开关：`--lambda-oe` / `--no-filter` / `--no-balancing`。
+
+**验收**：两次 dry-run（smoke/B60）打印与落盘正常；真实冒烟 `exit=0`（§2.27）。
+
+**顺带发现（待拍板）**：`protocol.md` §3.6 表里 **E1-3 / E1-10 两行配置写法疑似笔误**
+（两行都写作 `lambda_oe: 0.5 + apply_ood_filter: false`）。按 [`远OOD讨论记录.md`] §13.1 的 2×2 语义：
+**E1-3（不处理）= `lambda_oe: 0.0` + 过滤关**；E1-10（OE 但不过滤）= `lambda_oe: 0.5` + 过滤关。
+run.py 已按 §13 语义提供开关，protocol 待拍板后同步修改。
+
+## 2.29 memmap 接入 loader（前置阶段③的 I/O 准备，2026-10-09）
+
+**背景**：24.7 GB 缓存早已建好（2026-09-29，125,510×256×256×3 uint8，构建期与 WILDS 索引逐条对齐），
+但 loader 一直直读 PNG。
+
+**改动**：
+- `common/memmap.py`：新增读取侧 API `find_cache / MemmapCache / try_open_cache`；
+  `build_file_list` 拆出 `metadata_rel_paths`；`check` 改走 `find_cache`；**修 ROOT 路径 bug**
+  （搬迁到 `common/` 后仍是 `parents[1]` → 指向不存在的 `exp/rxrx1/data/...`，改 `parents[3]`）。
+- `common/rxrx1_dataset.py::RxRx1ImageListDataset`：新增 `use_memmap`（`"auto"`/`"on"`/`"off"`，默认 auto）。
+  记录路径（`str(image_root / rel)`）反切相对路径查表（行号 == metadata.csv 行序）；
+  命中 → `Image.fromarray(np.array(mmap[j]))`；未命中 → 回退 PNG。
+  - auto：无缓存静默回退（打一行）；on：无缓存/零命中直接报错；off：A/B 对照。
+  - 只对 `sample_size==256` 且路径在 `image_root` 下的文件记录生效（far-OOD 外部目录自动回退）。
+- `load_rxrx1` 从 `data_config.use_memmap` 透传给池/val/test；`dataset_config` 记录该值。
+- `eval_offline.py` 同样透传；`check_data.py` 新增段 [5]（命中率/逐像素/吞吐，参数 `--memmap/--memmap-samples/--memmap-bench`）。
+
+**验收（全部实测）**：
+
+| 检查 | 结果 |
+|---|---|
+| `memmap.py --check-only` | 200/200 抽查逐像素一致；路径序与 WILDS 一致 ✔ |
+| `check_data --split smoke_s0 --memmap auto` | 330/330 命中；4/4 逐像素一致 ✔ |
+| `check_data --split B60_s0 --memmap on` | 40612/40612 命中；4/4 一致 ✔ |
+| JODA 真实管线（冒烟日志） | `[rxrx1] memmap：命中 330/330、80/80、330/330` ✔ |
+
+**吞吐**（8 workers，含 EVAL_TRANSFORM，batch=32；温热缓存，两次测量取稳定组）：
+
+| 读法 | batch=32 | batch=8 |
+|---|---|---|
+| memmap | **1960 img/s** | 2043 img/s |
+| 直读 PNG | 1154 img/s | 1148 img/s |
+
+→ 温热缓存下 ≈1.7×；**冷缓存/磁盘受限时差距大得多**（历史单进程冷缓存 22 img/s）。
+（注：单进程小样本对比曾出现 0.5–1.3× 的噪声结果——样本太小且 page cache 命中，不作结论；
+`batch_size=None` 的逐条 IPC 对比会把两者压到瓶颈同值 ~800 img/s，也不作数。）
+
+## 2.30 离线评测修复（eval_offline，2026-10-09）
+
+三个问题与修复（均在本轮发现）：
+
+| # | 问题 | 修复 |
+|---|---|---|
+| 1 | 惰性 `import joda_al` 需要手动 `PYTHONPATH`，文档里的调用方式直接失败 | `build_model` 里自动把 `<repo>/JODA/src` 加入 `sys.path` |
+| 2 | **头部维度逐轮增长**（OSDAL 提升新类，冒烟实测 6→10），固定用初始类数建模型 → 最后一轮 `size mismatch` | 新增 `_infer_num_classes(sd)`：从 checkpoint 的 `clsmodel.*` 权重推断输出维度（LinearHead 单权重 / ClassificationHead 取 `linear3`） |
+| 3 | 离线评测未走 memmap | `RxRx1ImageListDataset(..., use_memmap=data_config.get("use_memmap", "auto"))` |
+
+**验收**（对冒烟 3 个 checkpoint）：
+- c0/c1 的 `id_test acc` = **0.11818 / 0.10606**，与 JODA 的 `test_avg_acc` **逐位一致**（交叉校验通过）；
+- c2 自动推断 `6 -> 10` 后加载成功；`id_test acc=0.1485`（plain acc）与 JODA `0.1697`（balanced）
+  **不相等是口径差异**（plain 计权 vs 逐类平均），不是 bug；
+- ood_test / gen_gap / worst_celltype 正常输出（`results/_offline/`）。
+
+## 2.31 本轮踩坑汇总（复用清单）
+
+1. **搬迁后 ROOT 路径失配**：`memmap/benchmark/explore.py` 从 `scripts/` 搬到 `exp/rxrx1/common/` 后
+   仍是 `parents[1]`，指向不存在的 `exp/rxrx1/data/...`。搬脚本时必须连路径断言一起改。
+2. **eval_offline 的头部增长问题**（§2.30 #2）任何 OSDAL 逐轮 checkpoint 都会撞上。
+3. **conda run + python - <<EOF（heredoc）** 回显不正常/丢输出 → 写成 `/tmp/*.py` 再跑。
+4. JODA 日志中 float 行 = **train loss**，tensor 行 = val loss（且重复打印）；
+   val loss 含未掩码的 D 类 → 大且上升属正常。
+5. `results/` 里 dry-run 只留配置文件不算“已跑”；run.py 护栏按 stats/checkpoint/scenario 判断。
+
+## 2.32 前置阶段③：B60 全量收敛验证（`exp1_joda_B60_conv30_s0`，2026-10-09）
+
+**配置**：`run.py --scheme B60 --cycles 1 --num-epochs 30 --eval-frequency 5`；
+L0=3,480（696 类 × 5）；batch 32 / workers 8；memmap auto；无 far-OOD（B60 划分 `far_ood: null`，
+本阶段只验证“模型 + 数据管线在真实规模下收敛”，不涉及过滤）。
+
+**train loss 轨迹**（float 行；$\ln 696 = 6.5453$）：
+
+| 评估点 | ep≈0 | ep≈5 | ep≈10 | ep≈15 | ep≈20 | ep≈25 |
+|---|---|---|---|---|---|---|
+| train loss | 7.147 | 6.389 | 6.168 | 5.935 | 5.692 | **5.368** |
+
+**cycle-0 最终测试**（test_set = id_test，指标口径见 §4.3）：
+
+| 指标 | 值 | 对照 |
+|---|---|---|
+| `Test Acc`（InD balanced） | **0.007149** | 1/696 = 0.001437 ⇒ **≈4.97× 随机** |
+| `Test Avg Acc` | 0.004628 | 带缩放（§4.3 口径） |
+| `Val Avg Acc` | 0.003292 | ≈2.3× 随机 |
+
+**结论**：阶段③两项验收判据都过 —— ① train loss 明显低于 $\ln 696$（末次 5.37，低 1.18）；
+② test_acc 明显高于 1/696（5×）。
+
+时间轴（GPU）：18:59:34 开始训练 → 19:04:29 `Training Done`（30 epoch + 6 次全量评估 ≈ 5 min）
+→ 19:04:54 cycle-0 指标 → 进入全量规模选择阶段（37k 候选）。
+**旧进程已于 2026-10-09 21:12 停止**：未优化的 top-k 跑了 >1.5 h 仍未完成，其唯一用途
+（“旧总时长”）被 §2.33 的向量化实测数据取代；同配置的优化版已完成全流程（见 §2.33）。
+
+---
+
+## 2.33 JODA 选样打分向量化（性能优化，2026-10-09）
+
+**问题**（前置阶段③的产物暴露的）：`JodaLogic.calculate_greedy` 是"逐样本 × 逐类"的
+Python 循环，每轮 assess / top-k 需要数百万次微算子（含反复 numpy→GPU→numpy 搬运）。实测：
+- `assess`（3,480 标注样本）：**36 min**（19:04:56 → 19:40:55，旧代码）；与冒烟数据拟合
+  出 **O(n²)** 增长（3480² 与 212² 的比值精确吻合）；
+- 该阶段 GPU 利用率在 2%–99% 间抖动（微操作 + 同步主导，不是算力瓶颈）；
+- 外推：9 轮全量仅 assess ≈ 28 h + 每轮 top-k（37k 候选）→ 正式实验无法开跑。
+
+**改动**（只改执行方式，算法语义不变）：
+- 文件：`JODA/src/joda_al/Selection_Methods/Coverage_Based_Methods/Joda_logic.py` 的
+  `JodaLogic.calculate_greedy`（L669 生效版，+109/−42）。类里 L522 有一份**被覆盖的历史
+  死代码副本，保持原样不动**；SisomLogic 的同名函数不受影响。
+- 实现：类库拼成一个大矩阵常驻显存；dist_a 按类分组、dist_b 一次批量距离矩阵
+  （逐元素同式 `||a_i − b_j||`）；分块（单块 ≤ 2^26 元素）控制显存；仅末段标量循环保留。
+- **逐项保留的语义**：`weight[1]==0` 时 dist_a 取第 2 近（自匹配行排除）；dist_b 以
+  "同类最近邻"为原点（不是样本自身）；`use_shapley` 逐元素加权；NaN/Inf 守卫、
+  `coverage_set` 更新、异常行为（缺类→KeyError、类样本<2→RuntimeError、
+  无"其他类"→RuntimeError）与旧版一一对应。
+
+**验证**（三层，全部通过）：
+1. **对拍单测** `exp/rxrx1/common/diagnostics/check_joda_greedy_equiv.py`（内嵌旧实现
+   golden reference）：6 组数值用例 max|Δ| ≤ 9.5e-7（多数为 0）；2 组异常场景异常类型一致；
+   改造前先自检"内嵌拷贝 vs 磁盘旧代码逐位一致"（0.00e+00）。
+2. **冒烟回归** `exp1_joda_smoke_vec_s0` vs 旧基准 `exp1_joda_smoke_s0`：**逐位一致** ——
+   阈值 `-4.933589458465576`、precision 0.01/1.0、类提升名单与计数、三行 stats、test 指标
+   全同（唯一条日志 `Gain-Mean` 相差第 7 位有效数字 ≈1e-7）。
+3. **全量规模回归** `exp1_joda_B60_conv30vec_s0` vs 旧 `exp1_joda_B60_conv30_s0`（B60，
+   30 epoch）：train loss 序列 6 个值**逐位一致**（7.1474…→5.368）；
+   `Test Acc = 0.007148896917518641` **逐位一致**；
+   `Gain-Mean: 4.127330780029297 / Gain-Std: 2.2803242206573486` **逐位一致**；
+   **assess 段 13.5 s（20:42:50.877 → 20:43:04.372）vs 旧 36 min → ≈160×**；
+   **top-k 段 5 min 18 s（20:43:04.637 → 20:48:22.242）**，拆开看：
+   * `build_greedy`（37k 张 SA 特征提取 + 逐批累积，**未优化**）：4 min 43 s（1161 批）
+   * 新打分循环（291 批 × 128）：**≈ 33 s**（旧实现同段按 assess 的单样本成本外推 ≈ 5–6.5 h）
+   候选 `37132/37132`、filtering 16 s、`Selection Precision: 1.0`、`New classes: [753]`（t_e=5）；
+   随后最终 retrain（30 ep，3 min 27 s）→ `Test Acc 0.006218571264058961`；
+   **整轮总时长 ≈ 12 min 35 s**（旧的未优化版：仅 assess+top-k 两项已 >100 min 且未跑完）。
+
+**基准**（合成数据，真实形状 696 类 × 5 = 3480 行、batch 128、dim 2168）：新实现 ≈230 ms/批
+→ assess(3480) ≈ 6.4 s vs 旧实测 2160 s → **≈335×**；小切片（100 类、batch 16）89×。
+
+**已知剩余可优化点**（暂不做，留待需要时）：
+- `build_greedy` 的 CPU 侧 `torch.cat` 逐批累积是 O(n²) 拷贝（37k 候选时 ≈6 TB 内存流量）
+  + 每批 NAC 特征提取开销：实测 **4 min 43 s**，是 top-k 段现在的剩余大头（打分已只需 33 s）；
+  改法：列表 append + 最终一次 `cat`（逐位等价、低风险），预计可省 5–10 min/轮；
+- dist_a 的"每类分组"循环在批内类很分散时 ≈128 次小算子/批，可改"按类 gather+padding 一次算完"。
+
+**文件与产物**：
+- 新测试脚本：`exp/rxrx1/common/diagnostics/check_joda_greedy_equiv.py`
+  （用法：`conda run -n joda python exp/rxrx1/common/diagnostics/check_joda_greedy_equiv.py [--bench]`）
+- 回归产物：`results/exp1_joda_smoke_vec_s0/`、`results/exp1_joda_B60_conv30vec_s0/`
+- 旧 `exp1_joda_B60_conv30_s0`（未优化）已于 21:12 **被主动停止**（其"旧总时长"参考价值已被本节数据取代，见 §2.34）。
+
+---
+
+## 2.34 正式实验首跑启动：`exp1_joda_b60_s0`（无-O JODA 全量，2026-10-09）
+
+**决策**：按用户指示，首跑"不额外构建 far-OOD"的 JODA 全量 —— 直接使用 B60 划分
+（`far_ood: null`，池内只有 I=696 ∪ D=443），其余参数取协议主臂默认：
+I=696 / D=443 / L0=3,480，cycles=9，query=1,000，epochs=100，batch=32，workers=8，
+t_e=5，eval_freq=5，λ_oe=0.5 + OOD 过滤开（主臂）；test_set=`id_test`（`ood_test` 离线补算）。
+
+**启动前处置**：
+- 旧 `exp1_joda_B60_conv30_s0`（未优化代码）**已停止**（SIGTERM；进程三件套
+  3720698/3720725/3720726）；停止后 GPU 上仅剩他用户进程（61 GB），本实验预计仅需数 GB。
+- dry-run 复核解析配置 ✔（写入 `results/exp1_joda_b60_s0/config.resolved.yml`）。
+
+**启动命令**（21:13 发起，GPU，memmap auto）：
+
+```bash
+cd /workspace/user/yuxuan/my_project/SUAT-AL
+conda run --no-capture-output -n joda python exp/rxrx1/exp1_osal/scripts/run.py \
+    --scheme B60 --seed 0 --tag exp1_joda_b60_s0 --device auto \
+    2>&1 | tee exp/rxrx1/exp1_osal/results/exp1_joda_b60_s0/console.log
+```
+
+**监控入口**：`results/exp1_joda_b60_s0/log.txt`（JODA 主日志）、`console.log`（终端全量落盘）、
+`stats_file.csv`（每 cycle 一行）、`checkpoint*.model`（每轮模型）。
+**预期时长**：基于 §2.33 实测外推 —— 单 cycle（100 ep 训练 + 选择开销）在标注量 3.5k→12.5k
+递增下，全 9 cycle 预计 **~3–5 h** 量级（等日志出来后回填真实节奏）。
+
+**启动时状态**：2026-10-09 21:13，PID 3735558（`start_active_learning.py`），
+`/dev/shm` 空闲 2.0 GB，显存空闲 ≈20 GB。
+
+**运行记录（中途快照，2026-10-09 晚）**：
+- **Cycle 0**（21:14:44 → 21:31:39，≈17 min）：100 ep 全程无早停；train loss 7.147 → 0.0962；
+  `Test Acc 0.006264893535244831`；assess 10 s；top-k 4m43s + 打分 30 s；候选 37132/37132
+  （无 O → 无过滤损失，日志 `OOD threshold omitted`）；`Selection Precision 1.0`、
+  `Recall(Lit) 0.172`；选择构成 inD 58.7% / nearOOD 41.3%；**New classes: [891]**。
+- **Cycle 1**（21:31:40 → 21:43:25，≈11m45s）：**早停生效** —— val_acc patience 5 走满
+  （P:5/5），训练在 ~ep41 停止，仅 5m41s（val acc 峰值 ep15=0.008230 后回落）；
+  `Test Acc 0.006755978657249242`；覆盖增益量级明显变大（Gain-Mean 9.79）；
+  top-k 4m43s / 候选 36132/36132 / `Precision 1.0`、`Recall(Lit) 0.195`、inD 59.9%；
+  **发现新类 17 个**：`[978, 957, 912, 826, 973, 753, 763, 887, 841, 892, 1001,
+  1082, 803, 950, 870, 1025, 902]`（→ cycle 2 起 InD 达 714 类）。
+- **Cycle 2**（21:43:26 → 21:54:23，≈11 min）：训练 ~5m25s 再次早停（P:5/5，~ep35）；
+  `Test Acc 0.007778445813918533`（714 类）；top-k 4m10s / 候选 35132/35132；
+  `Precision 1.0`、`Recall(Lit) 0.216`、inD 63.4%；**发现新类 49 个**（累计 67，InD → 763 类）。
+  新类名单见 log.txt（21:54:23 行）：`1133, 1075, 831, 820, 1120, 901, 860, 847, 959, 722,
+  846, 760, 794, 1043, 834, 858, 726, 737, 872, 752, 852, 970, 1057, 1113, 1014, 790,
+  1026, 885, 865, 1008, 1018, 993, 881, 929, 814, 714, 981, 809, 1098, 1052, 1047, 926,
+  921, 1105, 800, 729, 725, 1131, 941`。
+- **Cycle 3**（21:54:25 → 22:07:59，≈13m34s）：训练 7m54s（~ep40 早停）；
+  `Test Acc 0.012044778234377215`（763 类，≈9.2× 随机）；top-k 4m12s / 候选 34132/34132；
+  `Precision 1.0`、`Recall(Lit) 0.236`、inD 68.2%；**新类 46 个**（累计 113，InD → 809）：
+  `883, 806, 1051, 1065, 1070, 791, 839, 768, 1006, 720, 890, 1019, 782, 751, 935, 897,
+  1027, 730, 1037, 702, 1136, 894, 1009, 1046, 788, 823, 735, 1003, 1032, 1078, 849, 962,
+  844, 789, 739, 703, 761, 1130, 1044, 1010, 910, 1050, 697, 786, 1053, 1040`。
+- **Cycle 4**（22:07:59 → 22:22:25，≈14m26s）：训练 8m51s（~ep40 早停）；
+  `Test Acc 0.010220548682087143`（809 类）；top-k 3m56s / 候选 33132/33132；
+  `Precision 1.0`、`Recall(Lit) 0.2545`、inD 69.3%；**新类 78 个**（累计 191，InD → 887，约占 443 的 43%）：
+  `919, 848, 1083, 949, 718, 750, 937, 969, 1000, 796, 930, 1080, 878, 967, 740, 980, 1004,
+  1077, 873, 732, 1101, 859, 776, 850, 704, 769, 745, 754, 999, 1106, 874, 1069, 721, 1033,
+  961, 811, 871, 1116, 1076, 869, 994, 1132, 1067, 819, 908, 1114, 1034, 716, 711, 780, 1035,
+  851, 898, 773, 770, 698, 1095, 956, 816, 931, 813, 1111, 928, 792, 886, 939, 1110, 772,
+  1049, 893, 866, 700, 900, 1123, 944, 899, 828, 707`。
+- **Cycle 5**（22:22:25 → 22:37:13，≈14m48s）：训练 9m23s（~ep40 早停，epoch 12–17s，
+  GPU 竞争期偏慢）；`Test Acc 0.011542984464937798`（887 类）；top-k 3m47s（1005 候选）；
+  候选 32132/32132；`Precision 1.0`、`Recall(Lit) 0.2688`、**inD 77.3%（新高）**；
+  max/min cov-gain = 2.16 / −7.69；**新类 74 个**（累计 265，InD → 961，约占 443 的 59.8%）：
+  `1063, 830, 1087, 755, 877, 1020, 1134, 1137, 1012, 1081, 1124, 1039, 705, 895, 1028, 1108,
+  960, 862, 713, 774, 1054, 867, 795, 799, 715, 880, 1109, 922, 1088, 749, 1058, 853, 938,
+  775, 1073, 889, 1079, 987, 954, 1084, 1015, 1122, 825, 884, 857, 1128, 787, 1090, 958, 991,
+  1092, 845, 924, 1068, 864, 1030, 802, 1062, 1061, 882, 1023, 757, 983, 876, 1021, 1102,
+  1071, 875, 1029, 911, 992, 932, 1096, 724`。
+- **Cycle 6**（22:37:14 → 22:50:45，≈13m31s）：训练 8m（~ep35 早停）；
+  `Test Acc 0.009350903441132466`（961 类）；top-k 3m44s（973 候选）/ 候选 31132/31132；
+  `Precision 1.0`、`Recall(Lit) 0.2832`、**inD 86.7%（新高）**；max/min cov-gain = 6.52 / −29.11；
+  **新类 48 个**（累计 313，InD → 1009，约占 443 的 70.7%）：
+  `743, 762, 953, 906, 699, 696, 971, 982, 734, 1093, 868, 1064, 1094, 801, 1117, 827, 996, 966, 925, 1103, 1125,
+  829, 986, 916, 709, 947, 706, 784, 1011, 1074, 977, 1038, 1121, 712, 1002, 767, 979, 1042, 736, 985, 905, 903,
+  838, 863, 1100, 817, 710, 923`。
+- **Cycle 7**（22:50:48 → 23:19:01，≈28m13s）：**长训练轮**——val acc 在 ep35 (0.00976) 与 ep55 (0.01010)
+  两次创新高、patience 反复重置，**ep85 才早停**（训练 22m35s，往常 2.5 倍）；
+  `Test Acc 0.013896915160020914`、**`Test F1 0.012724`（较历轮 ~0.0015 提升一个数量级）**、
+  `Test Avg Acc 0.010551`（1009 类）；top-k 3m36s（942 候选）/ 候选 30132/30132；
+  `Precision 1.0`、**`Recall(Lit) 0.3016`（破 0.30）**、**inD 88.7%**；
+  Gain-Mean 1.085（Std 0.354，骤降）；max/min cov-gain = 6.51 / +1.89；**新类 38 个**（累计 351，InD → 1047，约占 443 的 79.2%）：
+  `747, 854, 964, 998, 842, 1007, 748, 1056, 995, 783, 733, 758, 708, 907, 963, 1060, 915, 1024, 731, 1036, 810,
+  777, 764, 808, 824, 896, 861, 1059, 913, 785, 1005, 927, 1066, 968, 1104, 807, 759, 778`。
+- **Cycle 8**（23:19:03 → 23:51:31，≈32m28s）：训练 26m48s（ep80 早停，val acc 在 ep25/35/40/50 多次新高，ep50 峰值 0.01130）；
+  `Test Acc 0.01843428297821403`、`Test F1 0.015975183958144554`、`Test Avg Acc 0.015165058936400981`（1047 类）；
+  top-k 3m34s（911 候选）/ 候选 29132/29132；`Precision 1.0`、`Recall(Lit) 0.3213`、**inD 90.4%**；
+  max/min cov-gain = 4.82 / +1.51；**新类 36 个**（累计 387，InD → 1083，约占 443 的 87.4%）：
+  `914, 955, 1045, 933, 965, 798, 728, 771, 1085, 836, 815, 946, 975, 855, 766, 1022, 945, 793, 976, 821, 918, 812,
+  948, 909, 843, 837, 1041, 1086, 951, 805, 943, 988, 832, 822, 738, 940`。
+- **9 轮选择全部完成（cycles 0–8）**：**类发现全曲线**：1 → 17 → 49 → 46 → 78 → 74 → 48 → 38 → 36（累计 **387/443，87.4%**）；
+  `Recall(Lit)` 0.172 → 0.195 → 0.216 → 0.236 → 0.2545 → 0.2688 → 0.2832 → 0.3016 → 0.3213；
+  inD 58.7 → 59.9 → 63.4 → 68.2 → 69.3 → 77.3 → 86.7 → 88.7 → 90.4%；Precision 9 轮恒 1.0；
+  `stats_file.csv` 现有 10 行数据（9 cycle + final）。
+- 🏁 **最终训练（final model）完成（23:51:33 → 00:20:45，训练 29m12s）**：1083 类（696 inD + 387 发现），
+  **100ep 跑满未触发早停**（val acc ep30→ep85 持续爬升 0.0139→0.01797，达峰后高位盘整至末轮 0.017223，patience 末值仅 2/5）；
+  **最终 Test 指标（00:21:03，id_test）**：`Test Acc 0.028083657838409368`、`Test F1 0.023555263817590738`、
+  `Test Avg Acc 0.022358257585501612`、`Val Avg Acc 0.013745610184372257`；
+  相比 cycle 8（0.018434）**再提升 +52%**，≈ **32× 随机**（1/1139 ≈ 0.000878）。
+- 🏁 **全实验收官（21:13:30 启动 → 2026-10-10 00:21:04 结束，总时长 ≈3h07m34s；exit=0，无 Traceback/ERROR）**：
+  | 指标 | Cycle 0 起步 | Cycle 8 | Final model |
+  |---|---|---|---|
+  | Test Acc | 0.00626 | 0.01843 | **0.02808** |
+  | Test F1 | ≈0.0008 | 0.01598 | **0.02356** |
+  | Test Avg Acc | — | 0.01517 | **0.02236** |
+  | 类数 | 697 | 1083 | 1083 |
+  | 累计发现 | 1/443 | 387/443 (87.4%) | — |
+  **产物清单**：`checkpoint_0..8.model`（逐轮模型，各 ~140MB）、`checkpoint.model`（最终模型）、
+  `stats_file.csv`（10 行）、`log.txt`（1437 行）/ `console.log`、`config.resolved.yml`/`config.for_joda.yml`、`Figures/Values-0..8.pdf+pickle`（覆盖率曲线）。
+  （2026-10-11：结果目录已更名 `exp1_joda_b60_s0_done/`；TensorBoard 日志仍在 `results/tf_board/exp1_joda_b60_s0/`。另：`tracking_stream.txt`=标量文本流 `Key-cycle::value`；`stat_statistics_N.csv`=每轮候选 OOD 打分表；`scenario_state/log.json`=状态快照。）
+- 💡 **checkpoint 语义（源码 `pytorch_engine.py` L178-192 确认）**：训练循环内仅在 val 指标创新高时保存 `checkpoint.model`（最终训练为 ep85，val acc 0.017967）；
+  `Training Done` 后若启用早停则 `load_model` **重新载入该最优 checkpoint 再跑 Test**——所以 log 中的 Test Acc/F1/Avg Acc 均为 **val 最优模型的测试结果**（各 cycle 同理）。
+- ⚠️ **`stats_file.csv` 格式**（供后续解析）：10 行 × 7 列（9 个 cycle 行 + 1 个 final 行；final 行 `valued_unlabeled_data`/`selected_idx` 为空）；其中
+  `loss`/`val_acc` 为 20 个评估点的**列表字符串**，`valued_unlabeled_data` = 全部候选的
+  覆盖值列表（cycle 0 为 37132），`selected_idx` = 1000 个下标；`test_acc/test_f1/test_avg_acc`
+  为标量。Python 解析需 `csv.field_size_limit(10**9)`；`awk -F','` 会因单元格内逗号错乱。
+
+---
+
+## 2.35 实验一解耦（协议 v0.3）与 Random 基线启动（2026-10-11）
+
+- **协议瘦身解耦（v0.3）**：`protocol.md` 瘦身为"总览 + 公共数据/口径 + 指针"；全文存档 `protocols/archive_protocol_v0.2.md`；
+  新增子协议：`protocols/p1a_discovery_no_ood.md`（无 O 发现线，主用）、`protocols/p1b_filter_with_ood.md`（有 O 过滤线 H1′，阻塞于 far-OOD 预检）。
+- **校正**：原 §3.6 E1-3 行笔误（与 E1-10 重复）→ 已在 P1b 臂表修正（E1-3 = λoe 0.0 + 过滤关 = "不处理"）。
+- **口径固化（代码级）**：`test_acc/f1` = 每轮按已提升类重建的 id_test 子集上的微平均（未发现类不进分母）；
+  `avg_acc` = (已提升类/1139)×bal_acc ≈ 论文口径（未发现类=0）；Test 指标基于 val 最优 checkpoint；
+  离线补算 `common/eval_offline.py`（全类 id_acc / ood_acc / gen_gap / worst_celltype）。
+- **Random 基线启动**：`exp1_random_b60_s0`（同划分 B60_s0、seed 0、全套超参与 JODA 主跑一致），
+  19:48 启动、19:49:30 进入 cycle 0 训练；GPU 与他人共享（liyuan 的 mediqa 任务占 75.6GB，剩 ~4GB），
+  已加 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`，首测显存 ~1.9GB。
+- **TensorBoard 启动**：`tensorboard --logdir results/tf_board --port 6006 --bind_all`（服务端 curl 自检 HTTP 200；**服务器环境需在 VS Code PORTS 面板转发 6006 后**用 http://localhost:6006 查看）。
+- **静态总览图工具**：`scripts/plot_overview.py`（读 stats_file.csv + tracking_stream.txt → `results/_figs/overview_<run>.png` 4 联图，无需端口转发）；已生成 JODA 主跑版，Random 完成后同法生成。
+
+## 2.36 Random 基线完成与 JODA 首对比（2026-10-11）
+
+- **跑完**：`exp1_random_b60_s0`（保留原名，不加 `-done` 后缀；P1a 登记与 TF/图引用均用此名）。
+  2026-10-11 19:48:04 → 22:40:40，**≈2h52m36s，exit=0，无 Traceback**；GPU 与 liyuan 任务共享（epoch 15–65s 波动）。
+  final 训练 21:56:29→22:40:19（100 ep 跑满未早停；val 峰值 0.014758 @ ep80；≈43m49s；JODA 对照 29m12s）。
+- **最终指标**（同预算 12,480，val 最优 checkpoint）：Test Acc **0.020828605290364878** / F1 **0.0187746910326148** / Avg Acc **0.01576358855250598**。
+- **逐轮序列**（10 点 = cycle0..8 + final）：
+  - `test_acc` = [0.006265, 0.008138, 0.008761, 0.011407, 0.010077, 0.010602, 0.010178, 0.017687, 0.016853, 0.020829]
+  - `test_avg_acc` = [0.003946, 0.002198, 0.002730, 0.002393, 0.002550, 0.002779, 0.004511, 0.013250, 0.013425, 0.015764]
+  - `test_f1` = [0.005610, 0.000975, 0.001700, 0.001342, 0.001381, 0.001558, 0.002829, 0.016036, 0.013167, 0.018775]
+  - 累计发现（进入各轮）[0, 1, 14, 67, 141, 218, 287, 343, 390, 414]；每轮新增 [1, 13, 53, 74, 77, 69, 56, 47, 24]；末 **414/443 = 93.5%**（InD 1110 类）。
+- **JODA vs Random 首对比**（同划分 B60_s0、同 seed 0、同预算 12,480）：
+
+| 指标 | JODA | Random | 差（rel） |
+|---|---|---|---|
+| Test Avg Acc（主读数） | **0.022358** | 0.015764 | **+41.8%** |
+| Test Acc | **0.028084** | 0.020829 | **+34.8%** |
+| Test F1 | **0.023555** | 0.018775 | **+25.5%** |
+| 已提升类 bal_acc（分解） | **0.0658** | 0.0434 | **+51.7%** |
+| 发现类数（末） | 387（87.4%） | **414（93.5%）** | Random +27 类 |
+| 总耗时 | 3h07m34s | 2h52m36s | — |
+
+  - **cycle 0 三指标逐位一致**（0.006265 / 0.003946 / 0.005610）→ 训练管线完全相同，cycle≥1 差异**全部来自选样器**。
+  - **广度 vs 深度**：Random 发现更多类（全程领先，进第 8 轮前差距最大 +39），但 JODA 把已提升类"学得更深"（bal_acc +51.7%）；中段 cycle 6–7 Random 的 avg_acc 领先（0.00451 / 0.01325 vs 0.00226 / 0.01055），cycle 8 起 JODA 反超并在 final 拉开。
+  - **final 增益放大**：cycle8→final，JODA avg_acc +47.4% rel vs Random +17.4% rel（acc：+52.3% vs +23.6%）→ 选样质量差异在最终模型上放大。
+  - **inD share** 两 run 同型上升（Random 0.58→0.95，JODA 同型）：随已提升类增多，任何选样都更高比例命中"已知类"，属闭环结构效应，**不是**选择器偏好诊断量。
+  - **A1 假设拆分**：质量维度 ✅（avg_acc JODA > Random）；"同预算发现更多"维度 ❌（本对局 Random 更多）→ 修正表述："无 O 场景下 JODA 的优势是'选得更精'而非'发现更广'"。
+- **产物**：`results/_figs/overview_exp1_random_b60_s0.png`（同一工具）；对比图 `results/_figs/compare_JODA_vs_Random.png`（新脚本 `scripts/plot_compare.py --run "名=目录" ...`，后续臂直接续加）；TB 事件 `results/tf_board/exp1_random_b60_s0`。
+- **注意**：单 seed（A1 定论需 seeds 1/2）；两 run 均未跑离线补算（`eval_offline.py`：全类 id_acc / ood_acc / gen_gap / worst_celltype）→ 下一优先。
+- 待办：Random 跑完登记 P1a 表；Ent/CoreSet/Badge/LfOSA 基线排队；各 run 完成后补离线评估（含 gen_gap）。

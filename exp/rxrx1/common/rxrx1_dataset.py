@@ -23,6 +23,7 @@ far-OOD。`label_idx`` 因此就是 ``range(len(initial))``。
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -31,6 +32,7 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset
 
+from exp.rxrx1.common.memmap import MemmapCache, try_open_cache
 from exp.rxrx1.common.splits import (
     IMAGE_REL_TEMPLATE,
     load_metadata,
@@ -55,6 +57,10 @@ class RxRx1ImageListDataset(Dataset):
     * ``kind == "noise"``：far-OOD 的 F2 来源，按索引种子即时生成 ``randn`` 张量，
       不占磁盘也不需要外部数据。种子固定保证同一索引在多次遍历中取值一致
       （能源评分会对池做多轮遍历，样本若随机变化则阈值不稳定）。
+
+    读取策略：``use_memmap``（``"auto"`` / ``"on"`` / ``"off"``）控制是否走
+    预解码的 memmap 缓存（见 `exp/rxrx1/common/memmap.py`，索引 == metadata.csv
+    行序）。命中时跳过 PNG 解码——这是本实验 I/O 瓶颈的解法。
     """
 
     def __init__(
@@ -65,12 +71,14 @@ class RxRx1ImageListDataset(Dataset):
         sample_size: int = DEFAULT_SAMPLE_SIZE,
         noise_seed: int = 0,
         transform: Any = None,
+        use_memmap: Any = "auto",
     ) -> None:
         self.records = list(records)
         self.image_root = str(image_root) if image_root is not None else None
         self.sample_size = int(sample_size)
         self.noise_seed = int(noise_seed)
         self.transform = transform
+        self.use_memmap = use_memmap
 
         # JODA 契约：targets 是平行于索引的标签列表
         self.targets = [int(r[1]) for r in self.records]
@@ -80,8 +88,67 @@ class RxRx1ImageListDataset(Dataset):
         self.samples = [(r[0], int(r[1])) for r in self.records]
         self.classes = sorted({t for t in self.targets if t >= 0})
 
+        # I/O 加速：尝试打开预解码 memmap 缓存（见 _init_memmap）
+        self._cache: Optional[MemmapCache] = None
+        self._cache_idx: Dict[int, int] = {}
+        self._init_memmap()
+
     def __len__(self) -> int:
         return len(self.records)
+
+    def _init_memmap(self) -> None:
+        """把文件记录映射到 memmap 行号；策略由 ``use_memmap`` 决定。
+
+        * ``"auto"``（默认）—— 有缓存就用，没有就回退 PNG 解码（不报错）；
+        * ``True`` / ``"on"`` —— 强制使用；缓存不可用 / 一条都映射不上直接报错；
+        * ``False`` / ``"off"`` —— 完全不走缓存（用于 A/B 对照或调试）。
+        """
+        mode = self.use_memmap
+        if isinstance(mode, str):
+            mode = {"auto": "auto", "on": True, "true": True, "yes": True,
+                    "off": False, "false": False, "no": False}.get(mode.strip().lower())
+            if mode is None:
+                raise ValueError(f"use_memmap 取值非法: {self.use_memmap!r}")
+        if mode is False or self.image_root is None or self.sample_size != DEFAULT_SAMPLE_SIZE:
+            return
+
+        cache = try_open_cache(Path(self.image_root))
+        if cache is None:
+            if mode is True:
+                raise FileNotFoundError(
+                    f"use_memmap=on 但 {self.image_root}/cache 下没有可用的 memmap 缓存；"
+                    f"请先运行 python exp/rxrx1/common/memmap.py --workers 32"
+                )
+            print(f"[rxrx1] memmap=auto：{self.image_root} 下没有可用缓存，回退 PNG 解码")
+            return
+
+        # 记录路径由 `str(image_root / rel)` 构造，这里反向切出相对路径查表
+        prefix = os.path.join(self.image_root, "")
+        n_file = n_under_root = 0
+        for i, record in enumerate(self.records):
+            path, kind = record[0], record[2]
+            if kind != FILE_KIND or not path:
+                continue
+            n_file += 1
+            if path.startswith(prefix):
+                n_under_root += 1
+                j = cache.rel_to_idx.get(path[len(prefix):].replace(os.sep, "/"))
+                if j is not None:
+                    self._cache_idx[i] = j
+
+        n_mapped = len(self._cache_idx)
+        if n_mapped == 0:
+            msg = (f"[rxrx1] memmap：{n_file} 条文件记录无一命中缓存"
+                   f"（image_root={self.image_root}）")
+            if mode is True:
+                raise RuntimeError(msg + "；请检查缓存与划分文件是否匹配")
+            print(msg + "，回退 PNG 解码")
+            return
+        if n_mapped < n_under_root:
+            print(f"[rxrx1] memmap：{n_under_root - n_mapped}/{n_under_root} 条记录"
+                  f"未命中缓存（回退 PNG 解码）")
+        self._cache = cache
+        print(f"[rxrx1] memmap：命中 {n_mapped}/{n_file} 条文件记录（{cache!r}）")
 
     def _load_noise(self, index: int) -> torch.Tensor:
         generator = torch.Generator().manual_seed(self.noise_seed * 1_000_003 + index)
@@ -91,6 +158,9 @@ class RxRx1ImageListDataset(Dataset):
         path, target, kind, _, _ = self.records[index]
         if kind == NOISE_KIND:
             image: Any = self._load_noise(index)
+        elif self._cache is not None and index in self._cache_idx:
+            # memmap 缓存：行号 == metadata.csv 行序（构建期与 WILDS 逐条对齐过）
+            image = Image.fromarray(np.array(self._cache.mmap[self._cache_idx[index]]))
         else:
             with Image.open(path) as handle:
                 image = handle.convert("RGB")
@@ -314,7 +384,10 @@ def feature_sizes(sample_size: int = DEFAULT_SAMPLE_SIZE) -> Dict[str, List[int]
     """
     size = int(sample_size)
     spatial = [size // 4, size // 8, size // 16, size // 32]
-    return {model: list(spatial) for model in ("Resnet18", "Resnet18T", "Resnet34", "Resnet50")}
+    return {
+        model: list(spatial)
+        for model in ("Resnet18", "Resnet18T", "Resnet18FL", "Resnet34", "Resnet50")
+    }
 
 
 def load_rxrx1(
@@ -344,6 +417,7 @@ def load_rxrx1(
     image_root = Path(data_config.get("image_root") or dataset["path"])
     sample_size = int(data_config.get("image_size", DEFAULT_SAMPLE_SIZE))
     eval_split = str(data_config.get("eval_split", "id_test"))
+    use_memmap = data_config.get("use_memmap", "auto")
     built = build_pool_and_splits(
         split=split,
         image_root=image_root,
@@ -386,12 +460,15 @@ def load_rxrx1(
         image_root=image_root,
         sample_size=sample_size,
         noise_seed=built["noise_seed"],
+        use_memmap=use_memmap,
     )
     validation_set = RxRx1ImageListDataset(
-        built["val_records"], image_root=image_root, sample_size=sample_size
+        built["val_records"], image_root=image_root, sample_size=sample_size,
+        use_memmap=use_memmap,
     )
     test_set = RxRx1ImageListDataset(
-        built["test_records"], image_root=image_root, sample_size=sample_size
+        built["test_records"], image_root=image_root, sample_size=sample_size,
+        use_memmap=use_memmap,
     )
 
     class_names = [built["class_names"].get(o, f"class{o}") for o in built["target_orig"]]
@@ -411,6 +488,7 @@ def load_rxrx1(
         "split_file": str(split_path),
         "split_name": split["meta"]["name"],
         "eval_split": built["eval_split"],
+        "use_memmap": str(use_memmap),
         "initial_per_class": built["initial_per_class"],
         "pool_size": len(built["pool_records"]),
         "n_labeled_initial": len(built["label_idx"]),

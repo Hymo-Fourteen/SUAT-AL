@@ -78,7 +78,12 @@ def build_model(model_name: str, num_classes: int, pretrained: bool = False):
       Resnet18F  -> 同上（但 head 输入 512d 特征）
       Resnet18FL -> ResNetCls(ResNet, LinearHead)          键: resnet.*, clsmodel.linear.*
     """
-    from joda_al.models import torchResnet  # 惰性导入：保持本模块可脱离 JODA 使用
+    # 惰性导入：本模块在无 JODA 时仍可 import；真正建模型时才把仓库自带的
+    # JODA/src 加入 sys.path —— 调用方不需要额外设置 PYTHONPATH=JODA/src。
+    joda_src = REPO_ROOT / "JODA" / "src"
+    if str(joda_src) not in sys.path:
+        sys.path.insert(0, str(joda_src))
+    from joda_al.models import torchResnet  # noqa: E402
 
     factory = {
         "Resnet18T": lambda: torchResnet.ResNet18(
@@ -95,6 +100,24 @@ def build_model(model_name: str, num_classes: int, pretrained: bool = False):
     return factory[model_name]()
 
 
+def _infer_num_classes(sd) -> "int | None":
+    """从 state_dict 推断分类头类别数。
+
+    必须这样做：OSDAL 里每轮都有新类被提升为 InD，**头部的输出维度逐轮增长**
+    （冒烟实测 6 → 10），离线评测若固定用初始类别数建模型，后面几轮的
+    checkpoint 会直接 size mismatch。
+    """
+    head = [k for k in sd if k.startswith("clsmodel.") and k.endswith(".weight")]
+    if not head:
+        return None
+    if len(head) == 1:  # LinearHead（Resnet18FL）：仅 clsmodel.linear.weight
+        return int(sd[head[0]].shape[0])
+    for k in head:      # ClassificationHead（Resnet18T/F）：linear3 是输出层
+        if "linear3" in k:
+            return int(sd[k].shape[0])
+    return None
+
+
 def load_checkpoint(path: Path, device, model_name: str, num_classes: int):
     ck = torch.load(path, map_location="cpu", weights_only=False)
     if isinstance(ck, dict) and "model_state_dict" in ck:
@@ -102,6 +125,10 @@ def load_checkpoint(path: Path, device, model_name: str, num_classes: int):
         sd = sd["task"] if "task" in sd else next(iter(sd.values()))
     else:
         sd = ck
+    inferred = _infer_num_classes(sd)
+    if inferred is not None and inferred != num_classes:
+        print(f"    [INFO] 按 checkpoint 推断类别数 {num_classes} -> {inferred}")
+        num_classes = inferred
     model = build_model(model_name, num_classes)
     missing, unexpected = model.load_state_dict(sd, strict=False)
     if missing:
@@ -219,7 +246,8 @@ def evaluate_experiment(exp_dir: Path, device, out_dir: Path):
     for name in ("id_test", "ood_test"):
         recs = split_records(split, image_root, name, sample_size=sample_size)
         ds = RxRx1ImageListDataset(recs, image_root=image_root,
-                                   sample_size=sample_size, transform=EVAL_TRANSFORM)
+                                   sample_size=sample_size, transform=EVAL_TRANSFORM,
+                                   use_memmap=data_config.get("use_memmap", "auto"))
         evals[name] = ds
         print(f"    {name}: {len(ds)} 张，{len(set(ds.targets))} 类，"
               f"cell_type={sorted(set(ds.cell_types))}")

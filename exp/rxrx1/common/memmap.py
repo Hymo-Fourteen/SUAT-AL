@@ -11,8 +11,12 @@
 因此可直接用 wilds 的 split 索引访问本缓存。
 
 用法:
-    conda run -n joda python scripts/build_rxrx1_memmap.py --workers 32
-    conda run -n joda python scripts/build_rxrx1_memmap.py --check-only
+    # 构建 / 校验（脚本形态）
+    conda run -n joda python exp/rxrx1/common/memmap.py --workers 32
+    conda run -n joda python exp/rxrx1/common/memmap.py --check-only
+
+    # 读取侧（loader 集成）：RxRx1ImageListDataset 的 use_memmap="auto" 会
+    # 通过下面的 MemmapCache / try_open_cache 自动打开本缓存。
 """
 import argparse
 import hashlib
@@ -22,15 +26,19 @@ import time
 from datetime import datetime, timezone
 from multiprocessing import Pool
 from pathlib import Path
+from typing import Any, Dict, Optional
 
 import numpy as np
 import pandas as pd
 from PIL import Image
 
-ROOT = Path(__file__).resolve().parents[1]
+# exp/rxrx1/common/memmap.py -> 仓库根
+# parents: [0]=common, [1]=rxrx1, [2]=exp, [3]=repo root
+ROOT = Path(__file__).resolve().parents[3]
 DATA_DIR = ROOT / "data" / "wilds" / "rxrx1_v1.0"
 CACHE_DIR = DATA_DIR / "cache"
-MMAP_PATH = CACHE_DIR / "rxrx1_256x256x3_uint8.mmap"
+CACHE_NAME = "rxrx1_256x256x3_uint8.mmap"
+MMAP_PATH = CACHE_DIR / CACHE_NAME
 INDEX_PATH = CACHE_DIR / "index.json"
 
 IMG_SHAPE = (256, 256, 3)
@@ -38,13 +46,25 @@ DTYPE = np.uint8
 ITEM_BYTES = int(np.prod(IMG_SHAPE)) * np.dtype(DTYPE).itemsize  # 196608
 
 
-def build_file_list():
-    """按 metadata.csv 行序生成绝对路径，与 WILDS 的 _input_array 逐条比对。"""
-    df = pd.read_csv(DATA_DIR / "metadata.csv")
+def metadata_rel_paths(data_dir: Path = DATA_DIR):
+    """按 metadata.csv 行序生成**相对路径列表**（memmap 索引 == 该行序）。
+
+    路径模板与 ``exp/rxrx1/common/splits.py::IMAGE_REL_TEMPLATE`` 一致；
+    构建缓存时 ``build_file_list`` 已把同一行序与 WILDS ``_input_array``
+    逐条比对过，因此该相对路径可直接用于缓存查找。
+    """
+    data_dir = Path(data_dir)
+    df = pd.read_csv(data_dir / "metadata.csv")
     rel = df.apply(
         lambda r: os.path.join("images", r.experiment, f"Plate{r.plate}", f"{r.well}_s{r.site}.png"),
         axis=1,
     ).values
+    return [str(p) for p in rel], df
+
+
+def build_file_list():
+    """按 metadata.csv 行序生成绝对路径，与 WILDS 的 _input_array 逐条比对。"""
+    rel, df = metadata_rel_paths(DATA_DIR)
     abs_paths = [str(DATA_DIR / p) for p in rel]
 
     # 与 wilds 官方实现比对，确保索引空间对齐（缓存正确性的前提）
@@ -58,6 +78,100 @@ def build_file_list():
         )
     print(f"[OK] 路径顺序与 WILDS 索引空间一致（{len(abs_paths)} 条）")
     return abs_paths, df
+
+
+# --------------------------------------------------------------------------- #
+# 读取侧 API（供 `rxrx1_dataset.RxRx1ImageListDataset` 使用）
+# --------------------------------------------------------------------------- #
+def find_cache(data_dir: Path) -> Optional[Dict[str, Any]]:
+    """缓存完整可用时返回元信息 dict，否则 None（auto 模式安全探测，不抛异常）。
+
+    校验：mmap 与 index.json 均存在、mmap 尺寸 == total_bytes、
+    shape/dtype 与代码一致、n == metadata.csv 行数。
+    """
+    data_dir = Path(data_dir)
+    mmap_path = data_dir / "cache" / CACHE_NAME
+    index_path = data_dir / "cache" / "index.json"
+    if not (mmap_path.is_file() and index_path.is_file()):
+        return None
+    try:
+        meta = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if list(meta.get("shape", ())) != list(IMG_SHAPE) or meta.get("dtype") != DTYPE.__name__:
+        return None
+    total = int(meta.get("total_bytes", 0) or 0)
+    if total <= 0 or mmap_path.stat().st_size != total:
+        return None
+    n = int(meta.get("n", 0) or 0)
+    try:
+        n_csv = sum(1 for _ in open(data_dir / "metadata.csv", "rb")) - 1
+    except OSError:
+        return None
+    if n != n_csv:
+        return None
+    return {
+        "data_dir": data_dir,
+        "mmap_path": mmap_path,
+        "index_path": index_path,
+        "n": n,
+        "total_bytes": total,
+        "built_at_utc": meta.get("built_at_utc"),
+    }
+
+
+class MemmapCache:
+    """只读 memmap 缓存句柄（索引 == metadata.csv 行序 == WILDS 全量索引空间）。
+
+    用法::
+
+        cache = MemmapCache(data_dir)        # 或 try_open_cache(data_dir)
+        arr = cache.get("images/HUVEC-01/Plate1/M23_s2.png")   # (256,256,3) uint8
+
+    ``get`` 返回**拷贝**（未命中返回 None），调用方可以随意改。
+    """
+
+    def __init__(self, data_dir: Path) -> None:
+        info = find_cache(data_dir)
+        if info is None:
+            raise FileNotFoundError(
+                f"{Path(data_dir) / 'cache'} 下没有可用的 RxRx1 memmap 缓存；"
+                f"请先构建: python exp/rxrx1/common/memmap.py --workers 32"
+            )
+        self.info = info
+        self.mmap: np.memmap = np.memmap(
+            info["mmap_path"], dtype=DTYPE, mode="r", shape=(info["n"],) + IMG_SHAPE
+        )
+        self._rel_to_idx: Optional[Dict[str, int]] = None
+
+    @property
+    def rel_to_idx(self) -> Dict[str, int]:
+        """相对路径 -> 行号；首次访问构建（约 0.1 s，之后常驻）。"""
+        if self._rel_to_idx is None:
+            rels, _ = metadata_rel_paths(self.info["data_dir"])
+            if len(rels) != self.info["n"]:
+                raise RuntimeError("缓存行数与 metadata.csv 不一致（缓存已过期？）")
+            self._rel_to_idx = {rel: i for i, rel in enumerate(rels)}
+        return self._rel_to_idx
+
+    def get(self, rel_path: str) -> Optional[np.ndarray]:
+        idx = self.rel_to_idx.get(rel_path)
+        if idx is None:
+            return None
+        return np.array(self.mmap[idx])
+
+    def __repr__(self) -> str:
+        gb = self.info["total_bytes"] / 1e9
+        return (f"MemmapCache(n={self.info['n']}, {gb:.2f} GB, "
+                f"built={self.info.get('built_at_utc')})")
+
+
+def try_open_cache(data_dir: Path) -> Optional[MemmapCache]:
+    """auto 模式入口：缓存可用返回句柄，否则 None。"""
+    try:
+        return MemmapCache(data_dir)
+    except FileNotFoundError:
+        return None
 
 
 def _worker(job):
@@ -141,9 +255,12 @@ def build(workers):
 
 def check(n_check=200):
     """抽查：memmap 内容 vs 直接解码 PNG，逐像素比对。"""
-    meta = json.loads(INDEX_PATH.read_text())
-    n = meta["n"]
-    mm = np.memmap(MMAP_PATH, dtype=DTYPE, mode="r", shape=(n,) + IMG_SHAPE)
+    info = find_cache(DATA_DIR)
+    if info is None:
+        print("[FAIL] 缓存不可用：缺文件 / 尺寸不符 / shape 或行数不一致")
+        return False
+    n = info["n"]
+    mm = np.memmap(info["mmap_path"], dtype=DTYPE, mode="r", shape=(n,) + IMG_SHAPE)
     paths, df = build_file_list()
 
     rng = np.random.default_rng(0)

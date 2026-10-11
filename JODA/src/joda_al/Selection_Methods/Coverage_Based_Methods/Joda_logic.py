@@ -670,60 +670,127 @@ class JodaLogic():
         """Return JODA coverage gains and per-sample statistics.
 
         Statistics columns: [dist_a, dist_b, dsa, energy, gen].
+
+        2026-10-09 向量化重写（只改执行方式，语义不变）：旧实现是"逐样本 × 逐类"
+        的 Python 循环——RxRx1 规模下一轮 assess 会产生数百万次微算子并反复做
+        host↔device 拷贝（实测 3480 样本 36 min、GPU 利用率忽高忽低）。本实现把
+        距离计算改为按批的稠密距离矩阵（分块控制显存），逐项保留旧语义：
+        * dist_a 取同类最近；``weight[1] == 0`` 时取第 2 近（等价于排除自匹配行）；
+        * dist_b 的原点是"同类最近邻"而不是样本自身；
+        * ``use_shapley`` 时按元素加权后再取范数（权重作用在差值上）；
+        * NaN/Inf 守卫与 ``coverage_set`` 的更新方式原样保留。
         """
+        device = self.device
+        labels = label_batch.detach().cpu().to(torch.long).numpy()
+        n = len(labels)
+        feats = torch.as_tensor(np.asarray(SA_batch), dtype=torch.float32, device=device)
+        dim = feats.shape[1]
+        energy = get_energy_score(score).cpu().detach().numpy()
+
+        # ---- 类库：仅 [0, num_class) 且在 cache 中的类（与旧版 range 循环口径一致）----
+        classes = [j for j in range(self.num_class) if j in self.SA_cache]
+        bank_parts = [np.asarray(self.SA_cache[j], dtype=np.float32) for j in classes]
+        bank = torch.as_tensor(np.concatenate(bank_parts, axis=0), dtype=torch.float32, device=device)
+        bank_labels = np.concatenate([[j] * len(p) for j, p in zip(classes, bank_parts)])
+        bank_slices = {}
+        offset = 0
+        for j, p in zip(classes, bank_parts):
+            bank_slices[j] = (offset, offset + len(p))
+            offset += len(p)
+        if self.use_shapley:
+            bank_weight = torch.cat([
+                torch.as_tensor(np.asarray(self.shapley_dict[j], dtype=np.float32),
+                                device=device).expand(len(p), dim)
+                for j, p in zip(classes, bank_parts)
+            ], dim=0)
+        else:
+            bank_weight = None
+
+        # 单块临时张量 ≤ ~2^26 个元素（约 256 MB float32），超出自动分块
+        max_elems = 2 ** 26
+
+        def _l2(a, b, a_weight=None, b_weight=None):
+            """(len(a), len(b)) 距离矩阵，语义 = ||a_i - b_j||（可逐元素加权）。"""
+            n_a, n_b = a.shape[0], b.shape[0]
+            rows = max(1, min(n_a, int(max_elems // max(1, n_b * dim))))
+            cols = max(1, min(n_b, int(max_elems // max(1, rows * dim))))
+            out = torch.empty(n_a, n_b, device=device)
+            for r0 in range(0, n_a, rows):
+                r1 = min(n_a, r0 + rows)
+                for c0 in range(0, n_b, cols):
+                    c1 = min(n_b, c0 + cols)
+                    diff = a[r0:r1, None, :] - b[None, c0:c1, :]
+                    if b_weight is not None:
+                        diff = diff * b_weight[None, c0:c1, :]
+                    if a_weight is not None:
+                        diff = diff * a_weight[r0:r1, None, :]
+                    out[r0:r1, c0:c1] = torch.linalg.norm(diff, dim=-1)
+            return out
+
+        # ---- dist_a：同类最近（weight[1]==0 时取第 2 近，等价于排除自匹配行）----
+        dist_a = torch.empty(n, device=device)
+        sa_a = torch.empty(n, dim, device=device)
+        for c in np.unique(labels):
+            rows = np.nonzero(labels == c)[0]
+            if c not in bank_slices:
+                # 与旧版 self.SA_cache[label] 缺键时的 KeyError 同义
+                raise KeyError(c)
+            lo, hi = bank_slices[c]
+            bank_c = bank[lo:hi]
+            a_w = None
+            if self.use_shapley:
+                a_w = torch.as_tensor(np.asarray(self.shapley_dict[int(c)], dtype=np.float32),
+                                      device=device).expand(len(rows), dim)
+            d_c = _l2(feats[rows], bank_c, a_weight=a_w)
+            if self.weight[1] == 0:
+                if bank_c.shape[0] < 2:
+                    # 旧实现同场景会因 torch.topk(k=2) 越界报错
+                    raise RuntimeError(
+                        "calculate_greedy: 类样本数 < 2 且 weight[1]==0，无法取第 2 近"
+                    )
+                idx = torch.topk(d_c, 2, dim=1, largest=False).indices[:, 1]
+            else:
+                idx = torch.argmin(d_c, dim=1)
+            dist_a[rows] = d_c.gather(1, idx.unsqueeze(1)).squeeze(1)
+            sa_a[rows] = bank_c[idx]
+
+        # ---- dist_b：以"同类最近邻"为原点到其他类库行的最近距离 ----
+        d_all = _l2(sa_a, bank, b_weight=bank_weight)
+        labels_t = torch.as_tensor(labels, dtype=torch.long, device=device)
+        bank_labels_t = torch.as_tensor(bank_labels, dtype=torch.long, device=device)
+        own_class = labels_t.unsqueeze(1) == bank_labels_t.unsqueeze(0)
+        if not bool((~own_class).any(dim=1).all()):
+            # 旧实现同场景会在 np.min(空列表) 处报错
+            raise RuntimeError(
+                "calculate_greedy: 存在没有任何'其他类'可比对的样本"
+            )
+        dist_b = d_all.masked_fill(own_class, float("inf")).min(dim=1).values
+
+        # ---- 统计量与增益（纯标量运算，与旧实现逐项一致）----
+        dist_a_np = dist_a.detach().cpu().numpy()
+        dist_b_np = dist_b.detach().cpu().numpy()
         cove_set = set()
         dsa_list = []
         all_dist_a = []
         all_dist_b = []
         energy_list = []
         gen_list = []
-        energy = get_energy_score(score).cpu().detach().numpy()
-        for i, label in enumerate(label_batch):
-            SA = SA_batch[i]
-            if self.use_shapley:
-                dist_a_list_batch = torch.linalg.norm(
-                    self.shapley_dict[int(label.cpu())].to(self.device) *
-                    (torch.from_numpy(SA).to(self.device) - torch.from_numpy(self.SA_cache[int(label.cpu())]).to(self.device)),
-                    dim=1
-                )
-            else:
-                dist_a_list_batch = torch.linalg.norm(
-                    torch.from_numpy(SA).to(self.device) - torch.from_numpy(self.SA_cache[int(label.cpu())]).to(self.device),
-                    dim=1
-                )
-            if self.weight[1] == 0:
-                idx_a = torch.topk(dist_a_list_batch, 2, dim=0, largest=False)[1][1]
-            else:
-                idx_a = torch.argmin(dist_a_list_batch, 0).item()
-
-            (SA_a, dist_a) = (self.SA_cache[int(label.cpu())][idx_a], dist_a_list_batch[idx_a])
-            dist_a = dist_a.cpu().numpy()
-
-            dist_b_list = []
-            for j in range(self.num_class):
-                if (j != int(label.cpu())) and (j in self.SA_cache.keys()):
-                    if self.use_shapley:
-                        dist_b_list += torch.linalg.norm(
-                            self.shapley_dict[j].to(self.device) * (
-                                torch.from_numpy(SA_a).to(self.device) - torch.from_numpy(self.SA_cache[j]).to(self.device)),
-                            dim=1).cpu().numpy().tolist()
-                    else:
-                        dist_b_list += torch.linalg.norm(
-                            torch.from_numpy(SA_a).to(self.device) - torch.from_numpy(self.SA_cache[j]).to(self.device),
-                            dim=1).cpu().numpy().tolist()
-
-            dist_b = np.min(dist_b_list)
-            dsa = dist_a / dist_b if dist_b > 0 else 1e-6
-            dsa = min(self.weight[0], 1.0) * ((energy[i] - self.weight[1]) / self.std[1]) +                   max(1.0 - self.weight[0], 0.0) * ((dsa - self.weight[0]) / self.std[1])
+        w0, w1 = self.weight
+        s1 = self.std[1]
+        for i in range(n):
+            dist_a_i = float(dist_a_np[i])
+            dist_b_i = float(dist_b_np[i])
+            dsa = dist_a_i / dist_b_i if dist_b_i > 0 else 1e-6
+            dsa = min(w0, 1.0) * ((energy[i] - w1) / s1) + max(1.0 - w0, 0.0) * ((dsa - w0) / s1)
             if surprise_strategy == "dist_a":
-                gain = float(dist_a)
+                gain = dist_a_i
             elif surprise_strategy == "dist_b":
-                gain = float(1.0 / dist_b) if dist_b > 0 else 1e-6
+                gain = float(1.0 / dist_b_i) if dist_b_i > 0 else 1e-6
             else:
                 gain = dsa
             dsa_list.append(gain)
-            all_dist_a.append(float(dist_a))
-            all_dist_b.append(float(dist_b))
+            all_dist_a.append(dist_a_i)
+            all_dist_b.append(dist_b_i)
             energy_list.append(float(energy[i]))
             gen_list.append(0.0)
             if (not np.isnan(dsa)) and (not np.isinf(dsa)):

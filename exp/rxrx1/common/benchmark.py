@@ -1,7 +1,7 @@
 """RxRx1 性能基准: PNG 解码速度 + ResNet18 前反向耗时.
 
 用法:
-    conda run -n joda python scripts/benchmark_rxrx1.py
+    conda run -n joda python exp/rxrx1/common/benchmark.py
 """
 import time
 from pathlib import Path
@@ -12,7 +12,8 @@ import torch
 import torch.nn as nn
 from PIL import Image
 
-ROOT = Path(__file__).resolve().parents[1]
+# exp/rxrx1/common/benchmark.py -> 仓库根（parents[3]=root）
+ROOT = Path(__file__).resolve().parents[3]
 DATA_DIR = ROOT / "data" / "wilds" / "rxrx1_v1.0"
 
 
