@@ -1398,15 +1398,30 @@ conda run --no-capture-output -n joda python exp/rxrx1/exp1_osal/scripts/run.py 
 | Test Avg Acc（主读数） | **0.022358** | 0.015764 | **+41.8%** |
 | Test Acc | **0.028084** | 0.020829 | **+34.8%** |
 | Test F1 | **0.023555** | 0.018775 | **+25.5%** |
-| 已提升类 bal_acc（分解） | **0.0658** | 0.0434 | **+51.7%** |
+| bal_acc（分解：全部已知类按类平均召回） | **0.02351** | 0.01617 | **+45.4%** |
+| 已提升类平均召回（仅 D 类） | **0.01712** | 0.01019 | **+68.0%**（共有类 +54%） |
 | 发现类数（末） | 387（87.4%） | **414（93.5%）** | Random +27 类 |
 | 总耗时 | 3h07m34s | 2h52m36s | — |
 
   - **cycle 0 三指标逐位一致**（0.006265 / 0.003946 / 0.005610）→ 训练管线完全相同，cycle≥1 差异**全部来自选样器**。
-  - **广度 vs 深度**：Random 发现更多类（全程领先，进第 8 轮前差距最大 +39），但 JODA 把已提升类"学得更深"（bal_acc +51.7%）；中段 cycle 6–7 Random 的 avg_acc 领先（0.00451 / 0.01325 vs 0.00226 / 0.01055），cycle 8 起 JODA 反超并在 final 拉开。
+  - **广度 vs 深度**：Random 发现更多类（全程领先，进第 8 轮前差距最大 +39），但 JODA 把已提升类"学得更深"（bal_acc +45.4%；提升类平均召回 +68%，共有类 +54%）；中段 cycle 6–7 Random 的 avg_acc 领先（0.00451 / 0.01325 vs 0.00226 / 0.01055），cycle 8 起 JODA 反超并在 final 拉开。
   - **final 增益放大**：cycle8→final，JODA avg_acc +47.4% rel vs Random +17.4% rel（acc：+52.3% vs +23.6%）→ 选样质量差异在最终模型上放大。
   - **inD share** 两 run 同型上升（Random 0.58→0.95，JODA 同型）：随已提升类增多，任何选样都更高比例命中"已知类"，属闭环结构效应，**不是**选择器偏好诊断量。
   - **A1 假设拆分**：质量维度 ✅（avg_acc JODA > Random）；"同预算发现更多"维度 ❌（本对局 Random 更多）→ 修正表述："无 O 场景下 JODA 的优势是'选得更精'而非'发现更广'"。
 - **产物**：`results/_figs/overview_exp1_random_b60_s0.png`（同一工具）；对比图 `results/_figs/compare_JODA_vs_Random.png`（新脚本 `scripts/plot_compare.py --run "名=目录" ...`，后续臂直接续加）；TB 事件 `results/tf_board/exp1_random_b60_s0`。
 - **注意**：单 seed（A1 定论需 seeds 1/2）；两 run 均未跑离线补算（`eval_offline.py`：全类 id_acc / ood_acc / gen_gap / worst_celltype）→ 下一优先。
+- **对外实验报告（2026-10-11）**：`report_2026-10-11_phase1.md`（协议/划分/指标/参数来源/算法/结果/复现，供周报与合作者阅读；对应提交 `51e1ce2`）。
+
+## 2.37 指标命名逻辑 · 发现动力学实测 · 公式修正与离线映射修复（2026-10-11 晚）
+
+- **指标命名逻辑**（已整理进报告 §4.6）：三层结构 = 来源/环节前缀（Selection/Test/FinalTest/Acc/Cycle）+ 角色词（val=选模型那份=ood_val；test=汇报那份=id_test，名字不随 split 变）+ 口径词（acc/f1/avg_acc）；`Lit`=literature（已知类）；`inD` 口径随提升动态扩大。
+- **Avg Acc 公式修正**：`(C_已知/1139) × bal_acc(全部 C_已知 个已知类)`（`ClassificationHandler.py:373`）；早前 "bal_acc 0.0658/0.0434"（错用 387/414 当分母）→ 正确：JODA bal 0.023514 / Random 0.016175（+45.4%）；提升类平均召回 0.017116 / 0.010188（+68.0%）。已同步修正报告/P1a/本文件/repo memory。
+- **发现动力学实测**（新脚本 `scripts/analyze_discovery_dynamics.py`，产物 `results/_analysis/*_dynamics.csv`）：
+  - 两跑 `selected_idx` 重放提升序列与 log **逐轮集合完全一致**；final checkpoint 逐类召回**逐位复现**官方 test_acc/avg_acc（0.028084/0.022358、0.020829/0.015764）→ 映射与口径闭环校验通过。
+  - 池内 D 类图片数均匀（29–33，mean 32.9），与提升轮次**不相关**（spearman≈0）→ "晚发现=类稀有"不成立；93% 的类第 3 轮前已被首碰，但提升是阈值事件（首碰轮提升 ≈ 0%）→ Random 近似"抽签排队"。
+  - JODA 尾部签名：未提升类 56 vs 29；3 个类到第 8–9 轮才首碰（Random 最晚第 6 轮）→ 能量选样系统性回避"最像已知类"的类。
+  - 逐类召回随提升轮次下降（JODA .030→.004–.007；Random .012→.004）；机制=曝光轮数（10−轮次）+ 标注量（期末命中 10–12 vs 5.6–6.3）+ 可分离性。
+  - 共有类（363）公平对比：JODA 0.01741 vs Random 0.01129（+54%）；JODA 独有 24 类召回 0.0127，Random 独有 51 类仅 0.0024（"虚胖"广度）。
+- **eval_offline 映射 bug 修复**：此前 `pred==label` 直比对所有提升类会算错（`set_map` 规则：输出索引=ind_classes 追加顺序）；现从 log 提升记录重建逐轮映射（scenario_log 长度交叉验证），无提升记录按 standard 场景处理；修复后 id 侧可逐位复现 JODA 报数（待跑全量离线补算）。
+- **能量回避假设验证**（新脚本 `scripts/analyze_energy_avoidance.py`，双探针）：cycle-0 探针（两跑同模型、无混淆）下 `spearman(energy, JODA 首触轮) = −0.335`（Random −0.139，≈2.4×弱）；cycle-8 探针（JODA 组内）未发现 56 类平均能量 **7.04 vs 其余 7.97**（MWU p=1e-9；52% 在低能量 Q1，其余类仅 21%）；JODA 三组（首触1-2/8-9/未发现）能量 7.88/7.07/7.04——晚+未发现组显著更低。**归因修正：主因=主得分中能量项(−logsumexp)+dsa margin（§6.3），类平衡仅二阶调制**；效应形式=小幅倾斜+阈值排队放大；跨跑对比受训练历史混淆不作证据。产物 `results/_analysis/energy_probe_checkpoint_{0,8}.csv`。
 - 待办：Random 跑完登记 P1a 表；Ent/CoreSet/Badge/LfOSA 基线排队；各 run 完成后补离线评估（含 gen_gap）。

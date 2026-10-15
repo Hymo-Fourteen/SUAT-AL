@@ -10,6 +10,14 @@ JODA 每轮只输出一个 `test_acc`/`test_f1`（对应配置里 `data_config.e
 * 实验一：另加 selection precision / 发现类数（那些由 JODA 直接写进
   `stats_file.csv`）。
 
+标签映射注意（2026-10-11 修复）
+------------------------------
+OSDAL（发现类逐轮提升）实验里，模型的输出索引 = 类在 ``ind_classes`` 列表中的
+位置（``AlteredDataset.set_map`` 规则：初始 ``[0..I-1]``，其后按每轮提升顺序追加），
+**不是**原始标签——直接 ``pred == label`` 会把所有提升类都算错。本模块从
+`log.txt` 的 "New classes: [...]" 记录重建逐轮映射（并以 `scenario_log.json`
+的类数做交叉验证）；无提升记录时按 standard 场景处理（标签=输出索引）。
+
 本模块不 import `joda_al`（模型构造在需要时惰性导入），因此划分与数据部分的逻辑
 可以脱离 JODA 单测。
 
@@ -31,6 +39,7 @@ import argparse
 import ast
 import glob as globlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -197,15 +206,82 @@ def predict(model, dataset, device, batch_size=128, num_workers=8):
     return np.concatenate(preds), np.concatenate(labels)
 
 
-def compute_metrics(preds, labels, cell_types):
+def _make_lut(classes) -> np.ndarray:
+    lut = np.full(4096, -1, dtype=np.int64)
+    for i, c in enumerate(classes):
+        lut[int(c)] = i
+    return lut
+
+
+def build_label_to_output_luts(exp_dir: Path, n_ind: int):
+    """按 ``AlteredDataset.set_map`` 规则重建「原始标签 -> 模型输出索引」映射。
+
+    输出索引 = 类在 ``ind_classes`` 列表中的位置：初始 ``[0..n_ind-1]``，
+    之后每一轮把当轮提升类按其出现在 ``log.txt`` 的 "New classes: [...]"
+    顺序追加。返回 ``(luts, has_promotions)``：
+
+    * ``luts[k]`` 对应 cycle=k 的 checkpoint（0..轮数-1），最后一个键
+      （=轮数）对应最终 ``checkpoint.model``；
+    * 找不到任何提升记录时返回 ``({}, False)``（standard 场景，标签=索引）。
+    """
+    log_path = exp_dir / "log.txt"
+    text = log_path.read_text(errors="ignore") if log_path.exists() else ""
+    events = [
+        [int(x) for x in re.findall(r"-?\d+", m.group(1))]
+        for m in re.finditer(r"New classes: \[([^\]]*)\]", text)
+    ]
+    if not events:
+        return {}, False
+
+    luts = {}
+    classes = list(range(n_ind))
+    luts[0] = _make_lut(classes)
+    for k, ev in enumerate(events, start=1):
+        classes = classes + ev
+        luts[k] = _make_lut(classes)
+
+    # 交叉验证：scenario_log.json 每轮保存的 ind_classes 长度应与重建一致
+    sl = exp_dir / "scenario_log.json"
+    if sl.exists():
+        try:
+            cycles = json.loads(sl.read_text(encoding="utf-8")).get("cycles", {})
+            for k, state in cycles.items():
+                ind = state.get("dataset_config", {}).get("ind_classes")
+                n_built = int((luts[int(k)] >= 0).sum()) if int(k) in luts else None
+                if ind is not None and n_built is not None and len(ind) != n_built:
+                    print(f"  [WARN] cycle {k}: scenario_log 已知类数 {len(ind)} "
+                          f"!= 日志重建 {n_built}（映射可能过时）")
+        except Exception as exc:  # pragma: no cover
+            print(f"  [WARN] scenario_log 交叉验证跳过: {exc}")
+    return luts, True
+
+
+def compute_metrics(preds, labels, cell_types, lut=None):
+    """严格口径指标：先把标签映射到模型输出索引（set_map 规则）再比较。
+
+    * ``lut=None`` 表示 standard 场景（标签=输出索引）；
+    * 不可映射的类（未发现）恒判错，并通过哨兵索引计入 balanced/macro
+      类别集（这些类的召回=0，符合协议 §3.7 的全类严格口径）。
+    """
+    labels_arr = np.asarray(labels)
+    mapped = lut[labels_arr] if lut is not None else labels_arr.astype(np.int64)
+    hit = (preds == mapped) & (mapped >= 0)
+    labels_ext = mapped.astype(np.int64).copy()
+    neg = mapped < 0
+    if neg.any():
+        uniq = np.unique(labels_arr[neg])
+        base = (int(lut.max()) + 1) if lut is not None else (int(labels_arr.max()) + 1)
+        sentinel = {int(c): base + i for i, c in enumerate(uniq)}
+        labels_ext[neg] = [sentinel[int(c)] for c in labels_arr[neg]]
     per_group = {}
     for g in np.unique(cell_types):
         m = cell_types == g
-        per_group[str(g)] = float((preds[m] == labels[m]).mean())
+        per_group[str(g)] = float(hit[m].mean())
     res = {
-        "acc": float((preds == labels).mean()),
-        "f1_macro": float(f1_score(labels, preds, average="macro", zero_division=0)),
-        "balanced_acc": float(balanced_accuracy_score(labels, preds)),
+        "acc": float(hit.mean()),
+        "acc_covered": float(hit[mapped >= 0].mean()) if (mapped >= 0).any() else float("nan"),
+        "f1_macro": float(f1_score(labels_ext, preds, average="macro", zero_division=0)),
+        "balanced_acc": float(balanced_accuracy_score(labels_ext, preds)),
         "acc_worst_celltype": float(min(per_group.values())),
         "acc_avg_celltype": float(np.mean(list(per_group.values()))),
     }
@@ -233,6 +309,12 @@ def evaluate_experiment(exp_dir: Path, device, out_dir: Path):
         return None
     split = json.loads(Path(split_file).read_text(encoding="utf-8"))
     sample_size = int(data_config.get("image_size", 256))
+    n_ind = len(split["class_roles"]["ind_original_class_ids"])
+    luts, has_promotions = build_label_to_output_luts(exp_dir, n_ind)
+    if has_promotions:
+        print(f"  提升记录 {len(luts) - 1} 轮；标签→输出索引按 set_map 规则映射")
+    else:
+        print("  未发现提升记录：按 standard 场景处理（标签=输出索引）")
 
     cks = find_checkpoints(exp_dir)
     if not cks:
@@ -272,10 +354,11 @@ def evaluate_experiment(exp_dir: Path, device, out_dir: Path):
             "joda_test_acc": joda_curve.get(cycle, float("nan")),
             "joda_eval_split": eval_split,
         }
+        lut = luts.get(cycle, luts[max(luts)]) if has_promotions else None
         for split_name, prefix in (("ood_test", "ood"), ("id_test", "id")):
             ds = evals[split_name]
             preds, labels = predict(model, ds, device, batch_size=128)
-            m = compute_metrics(preds, labels, np.array(ds.cell_types))
+            m = compute_metrics(preds, labels, np.array(ds.cell_types), lut)
             row.update({f"{prefix}_{k}": v for k, v in m.items()})
             cts = {k.replace("acc_ct_", ""): round(v, 4)
                    for k, v in m.items() if k.startswith("acc_ct_")}
