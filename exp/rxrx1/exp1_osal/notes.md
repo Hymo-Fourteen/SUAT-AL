@@ -1425,3 +1425,132 @@ conda run --no-capture-output -n joda python exp/rxrx1/exp1_osal/scripts/run.py 
 - **eval_offline 映射 bug 修复**：此前 `pred==label` 直比对所有提升类会算错（`set_map` 规则：输出索引=ind_classes 追加顺序）；现从 log 提升记录重建逐轮映射（scenario_log 长度交叉验证），无提升记录按 standard 场景处理；修复后 id 侧可逐位复现 JODA 报数（待跑全量离线补算）。
 - **能量回避假设验证**（新脚本 `scripts/analyze_energy_avoidance.py`，双探针）：cycle-0 探针（两跑同模型、无混淆）下 `spearman(energy, JODA 首触轮) = −0.335`（Random −0.139，≈2.4×弱）；cycle-8 探针（JODA 组内）未发现 56 类平均能量 **7.04 vs 其余 7.97**（MWU p=1e-9；52% 在低能量 Q1，其余类仅 21%）；JODA 三组（首触1-2/8-9/未发现）能量 7.88/7.07/7.04——晚+未发现组显著更低。**归因修正：主因=主得分中能量项(−logsumexp)+dsa margin（§6.3），类平衡仅二阶调制**；效应形式=小幅倾斜+阈值排队放大；跨跑对比受训练历史混淆不作证据。产物 `results/_analysis/energy_probe_checkpoint_{0,8}.csv`。
 - 待办：Random 跑完登记 P1a 表；Ent/CoreSet/Badge/LfOSA 基线排队；各 run 完成后补离线评估（含 gen_gap）。
+
+---
+
+## 2.38 ResNet-50 复验前的口径对齐：WILDS 官方参照 · 分组语义 · P1a 过滤从未生效（2026-10-26）
+
+> 背景：计划用 **ResNet-50** 复验 RxRx1 上的 JODA 效果（WILDS 基准骨干是 50，本地此前用 18）。
+> 本节的四项都是**会影响结果解读**的口径事实，全部已在代码/源码中找到出处。
+> 正式检查报告：`report_2026-10-26_phase1_check.md`。
+
+### 2.38.1 WILDS 官方 `'rxrx1'` 配置（权威参照，逐字）
+
+出处：`wilds/examples/configs/datasets.py:400`
+
+```python
+'rxrx1': {
+    'split_scheme': 'official',
+    'model': 'resnet50', 'model_kwargs': {'pretrained': True},
+    'transform': 'rxrx1', 'target_resolution': (256, 256),
+    'loss_function': 'cross_entropy',
+    'groupby_fields': ['experiment'],
+    'val_metric': 'acc_avg',
+    'optimizer': 'Adam', 'optimizer_kwargs': {},
+    'scheduler': 'cosine_schedule_with_warmup',
+    'scheduler_kwargs': {'num_warmup_steps': 5415},
+    'batch_size': 72, 'lr': 1e-3, 'weight_decay': 1e-5,
+    'n_groups_per_batch': 9,
+    'coral_penalty_weight': 0.1, 'irm_lambda': 1.0,
+    'n_epochs': 90,
+    'process_outputs_function': 'multiclass_logits_to_pred',
+}
+```
+
+与我们的差异只在 **batch(72 vs 32) / scheduler(cosine+warmup vs poly) / epochs(90 vs 100+早停)**；
+`lr=1e-3`、`wd=1e-5`、Adam、256×256、预训练、**逐图标准化 + rot90 + hflip 全部一致**
+（官方变换见 `wilds/examples/transforms.py:126` 的 `initialize_rxrx1_transform`）。
+
+### 2.38.2 【坑】`acc_avg` 是 pooled，不是"各组平均"
+
+**症状**：以为自己报告的 `acc_avg_celltype` 能和 WILDS 论文的 `acc_avg` 直接比。
+**原因**（`wilds/wilds/common/metrics/metric.py`）：
+
+```python
+def _compute(...):            return element_wise_metrics.mean()   # ← _avg = pooled 微平均
+@property
+def agg_metric_field(self):   return f'{self.name}_avg'
+def _compute_group_wise(...):
+    group_metrics, counts = avg_over_groups(...)                  # ← 只有 worst 用分组
+    worst_group_metric = self.worst(group_metrics[counts > 0])
+```
+
+即 `acc_avg` = 全体样本微平均；`acc_worst` 才用到分组。
+**解法**：`eval_offline.compute_metrics` 已拆成三个名字，互不混淆：
+
+| 键 | 语义 | 可与 WILDS 对表？ |
+|---|---|---|
+| `acc` / `acc_pooled` | 全体样本微平均 | ✅ 即官方 `acc_avg` |
+| `acc_avg_exp` | 各 experiment 准确率的算术平均（组织等权） | ❌ 不同聚合 |
+| `acc_worst_exp` | 最差 experiment | ✅ 即官方 `acc_worst` |
+| `acc_avg_celltype` / `acc_worst_celltype` | 按 4 个细胞系分组 | ❌ 分组维度不同 |
+
+**教训**：下游引用官方指标名之前，一定回源码看 `agg_metric_field` 到底聚合了什么。
+
+### 2.38.3 分组维度：`cell_type`(4) vs `experiment`(33/4/14)
+
+实测（`metadata.csv`）：
+
+| split | 图像数 | cell_type 数 | experiment 数 |
+|---|---|---|---|
+| pool (`train∩site1`) | 40,612 | 4 | 33 |
+| id_test (`train∩site2`) | 40,612 | 4 | 33 |
+| ood_val (`val`) | 9,854 | 4 | 4 |
+| ood_test (`test`) | 34,432 | 4 | 14 |
+
+`ood_test` 的 14 个批次按细胞系分布：HEPG2 3 / HUVEC 7 / RPE 3 / U2OS 1 —— **每个 experiment 只属于一个 cell_type**。
+所以按 `cell_type` 分组会把 14 个批次压成 4 个桶（HUVEC 一桶塞 7 个批次），而 RxRx1 的核心难点正是批次效应 → **必须补 `experiment` 分组**（已完成）。
+
+### 2.38.4 【关键】P1a 里 JODA 的 energy 过滤**全程未生效**
+
+**因果链**（`Joda_logic.py:169-183`）：
+
+```python
+ood_stats = (all_statistics[:, 6] == 2).float()      # 正类 = far-OOD(label<0)
+if torch.unique(ood_stats).numel() < 2:
+    self.optimal_threshold = None; return            # → 过滤被跳过
+```
+其中 `ood_stats = (label < 0)*2 + (label >= num_class)`。
+
+P1a 的池里**没有任何 label<0 的样本**（协议规定"不掺 far-OOD"）→ `ood_stats` 恒为 `{0,1}`
+→ **每一轮** `optimal_threshold=None` → `get_ind_candidate_mask` 直接放行。
+
+**影响**：
+- P1a 的 JODA vs Random 差异只能归因于 **OE 表示 + SISOMe 选样 + 类平衡**，**不含过滤**；
+- §2.37 里"JODA 的优势是选得更精""能量回避"等结论，同样应限定在**选择策略**范围内；
+- 过滤的收益/风险由 **P1b** 负责（这正是 v0.3 分线的理由）。
+
+**与冒烟的区别**：10-04 冒烟里出现 `Optimal threshold`，是因为冒烟配置**掺了噪声 far-OOD**。
+
+**待确认**：H100 上 P1a 全量 `log.txt` 中 `Optimal threshold` 是否一次都没出现、`OOD threshold omitted` 是否每轮都出现。若成立，P1a 报告需加限定语。
+
+### 2.38.5 本轮代码改动（皆 CPU 可验证）
+
+| 文件 | 改动 |
+|---|---|
+| `common/eval_offline.py` | ① `compute_metrics(experiments=)` → `acc_avg_exp`/`acc_worst_exp`/`acc_exp_*`/`n_experiments`；② 显式 `acc_pooled` 别名；③ `per_class_recall()` + `recall_summary()`（逐类召回长表 + 中位/p10/p90/零召回数）；④ `build_model` 支持 `Resnet50FL`；⑤ 修 `--out` 在仓库外时 `relative_to` 抛错 |
+| `exp1_osal/scripts/run.py` | tag 加入骨干短标识 `_model_tag()`（`Resnet18FL→r18fl`、`Resnet50FL→r50fl`），修复 18/50 撞同名目录（2026-10-20 已实际发生） |
+| `exp/rxrx1/README.md` | 实验索引更新（exp1 → v0.3 / P1a 完成 / P1b 阻塞），新增 `diag_supervised` 规划行 |
+| `scripts/check_model.py` | 🆕 模型自检（头结构 / `embDim` / stage 尺寸 / `layer_selection` 命中 / `sigmoids` 覆盖），`Resnet18FL` 与 `Resnet50FL` 均通过 |
+
+**tag 命名变更**（历史兼容）：
+
+| 时期 | tag 形式 | 例 |
+|---|---|---|
+| 历史（ResNet-18） | `exp1_<method>_<scheme>_s<seed>` | `exp1_joda_b60_s0`、`exp1_random_b60_s0` |
+| 现在（含骨干） | `exp1_<method>_<scheme>_<model>_s<seed>` | `exp1_joda_b60_r50fl_s0` |
+
+**逐类召回的实际价值示例**（冒烟 cycle 0, id_test）：10 个类里 **8 个召回为 0**，第 0/1 类召回 0.571/0.893
+→ `balanced_acc` 会把这种**双峰**抹成"均匀地差"，只有逐类分布能看出来。
+
+### 2.38.6 ResNet-50 接入现状（2026-10-20 完成，待提交）
+
+| 文件 | 改动 |
+|---|---|
+| `torchResnet.py` | 新增 `ResNet50FL`（Bottleneck[3,4,6,3] + `only_features` + `LinearHead(2048)`）；`_resnet` 按 arch 设 `embDim`（50→2048，18/34 不变；修 BADGE 静默错位的隐患） |
+| `model_utils.py` | 工厂新增 `Resnet50FL` |
+| `rxrx1_dataset.py` | `feature_sizes` 补 `Resnet50FL` 键 |
+
+自检结果：18FL 11.7M / pooled 512 / SA 960 维；50FL 25.6M / pooled 2048 / SA 3840 维；
+**两者 `layer_selection` 命中的层键名完全一致**（`AdaptiveAvgPool2d-1, Sequential-1/2/3`）→ 现有 `sigmoids` 可复用。
+GPU 冒烟 `exit=0`（1m59s）；全量首跑因 GPU 被他人 97% 占用（40.8 s/epoch）而按用户要求中止。

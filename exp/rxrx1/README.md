@@ -28,9 +28,10 @@ exp/rxrx1/
 
 | 目录 | 实验 | 状态 | 设计文档 |
 |---|---|---|---|
-| `exp1_osal/` | 实验一：RxRx1-OSDAL（类发现 + OOD 过滤） | 协议 v0.1，待实现 | [protocol.md](exp1_osal/protocol.md) · [notes.md](exp1_osal/notes.md) |
+| `exp1_osal/` | 实验一：RxRx1-OSDAL（类发现 + OOD 过滤） | 协议 **v0.3**；**P1a 已完成首对局**（JODA vs Random, seed 0）；**P1b 阻塞**（待 far-OOD 预检） | [protocol.md](exp1_osal/protocol.md) · [P1a](exp1_osal/protocols/p1a_discovery_no_ood.md) · [P1b](exp1_osal/protocols/p1b_filter_with_ood.md) · [notes.md](exp1_osal/notes.md) |
 | `exp2_domain_shift/` | 实验二：RxRx1 原生任务跨批次纯 AL | **Random 基线已实现并跑通冒烟**；其余方法待补 | [protocol.md](exp2_domain_shift/protocol.md) · [notes.md](exp2_domain_shift/notes.md) · [design.md](exp2_domain_shift/design.md) |
 | `exp3_combined/` | 最终形态：域偏移下的 OSDAL（RxRx1-OSDAL-DS） | roadmap | [design.md](exp3_combined/design.md) |
+| `diag_supervised/` | （规划中）标准 WILDS 全监督 ResNet-50 诊断 | 尚未创建；只做管线体检，**不与 AL 结果直接比较** | — |
 
 ## 代码放置约定
 

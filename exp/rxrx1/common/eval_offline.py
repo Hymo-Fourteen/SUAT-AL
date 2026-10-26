@@ -86,6 +86,7 @@ def build_model(model_name: str, num_classes: int, pretrained: bool = False):
       Resnet18T  -> ResNetCls(ResNet, ClassificationHead)  键: resnet.*, clsmodel.linear{,2,3}.*
       Resnet18F  -> 同上（但 head 输入 512d 特征）
       Resnet18FL -> ResNetCls(ResNet, LinearHead)          键: resnet.*, clsmodel.linear.*
+      Resnet50FL -> 同上，但 backbone 为 Bottleneck[3,4,6,3]（2048d 特征）
     """
     # 惰性导入：本模块在无 JODA 时仍可 import；真正建模型时才把仓库自带的
     # JODA/src 加入 sys.path —— 调用方不需要额外设置 PYTHONPATH=JODA/src。
@@ -100,6 +101,8 @@ def build_model(model_name: str, num_classes: int, pretrained: bool = False):
         "Resnet18F": lambda: torchResnet.ResNet18F(
             num_classes=num_classes, pretrained=pretrained, progress=False),
         "Resnet18FL": lambda: torchResnet.ResNet18FL(
+            num_classes=num_classes, pretrained=pretrained, progress=False),
+        "Resnet50FL": lambda: torchResnet.ResNet50FL(
             num_classes=num_classes, pretrained=pretrained, progress=False),
         "Resnet34": lambda: torchResnet.ResNet34(
             num_classes=num_classes, pretrained=pretrained, progress=False),
@@ -149,6 +152,32 @@ def load_checkpoint(path: Path, device, model_name: str, num_classes: int):
             f"model_name={model_name} 很可能与实际训练用的模型不一致"
         )
     return model.to(device).eval()
+
+
+def model_name_from_run(run_dir: Path, default: str = "Resnet18FL") -> str:
+    """从 run 目录的 `arg_config.json` 读训练时用的骨干名。
+
+    为什么不能硬编码
+    ----------------
+    checkpoint 只是「键名 -> 张量」的字典，**不包含架构信息**。所以
+    `load_checkpoint` 必须先用 `build_model(model_name, C)` 建出同构网络，
+    再按「键名 + 形状」逐个匹配。
+
+    ResNet-18FL 与 ResNet-50FL 的键名和形状都不同：
+      BasicBlock[2,2,2,2] / layer1.0.conv1 = (64,64,3,3) / head 512->C
+      Bottleneck[3,4,6,3] / layer1.0.conv1 = (256,64,1,1) / head 2048->C
+    用错的架构建网会直接 `size mismatch` 失败（`strict=False` 只容忍缺失/多余键，
+    **不容忍形状不符**）。所以分析脚本不能写死 "Resnet18FL"。
+    """
+    cfg_path = Path(run_dir) / "arg_config.json"
+    if cfg_path.exists():
+        try:
+            model = json.loads(cfg_path.read_text(encoding="utf-8")).get("model")
+            if model:
+                return str(model)
+        except Exception:
+            pass
+    return default
 
 
 def find_checkpoints(exp_dir: Path) -> dict:
@@ -256,12 +285,35 @@ def build_label_to_output_luts(exp_dir: Path, n_ind: int):
     return luts, True
 
 
-def compute_metrics(preds, labels, cell_types, lut=None):
+def compute_metrics(preds, labels, cell_types, lut=None, experiments=None):
     """严格口径指标：先把标签映射到模型输出索引（set_map 规则）再比较。
 
     * ``lut=None`` 表示 standard 场景（标签=输出索引）；
     * 不可映射的类（未发现）恒判错，并通过哨兵索引计入 balanced/macro
       类别集（这些类的召回=0，符合协议 §3.7 的全类严格口径）。
+
+    分组口径（⚠️ 容易混淆，2026-10-26 专门拆名）
+    ----------------------------------------------
+    WILDS 官方对 RxRx1 的分组维度是 ``experiment``，但它报告的 ``acc_avg``
+    **不是**“各组准确率的平均”——源码 `metric.py:_compute` 里 ``_avg`` 是
+    ``element_wise_metrics.mean()``，即 **pooled（微平均）**。真正用到分组的是
+    ``acc_worst``（``worst(group_metrics[counts>0])``）。
+
+    为避免同名不同义，本函数拆成三个明确的名字：
+
+    +----------------+------------------------------------------+
+    | 键 | 语义 |
+    +================+==========================================+
+    | ``acc`` / | 全体样本微平均（= WILDS ``acc_avg`` 的语义）|
+    | ``acc_pooled`` | |
+    +----------------+------------------------------------------+
+    | ``acc_avg_exp``| 各 experiment 准确率的**算术平均**（组织等权）|
+    | ``acc_worst_exp``| 最差 experiment 的准确率（= WILDS ``acc_worst``）|
+    | ``acc_avg_celltype`` / ``acc_worst_celltype`` | 同上，但按 cell_type 分组 |
+    +----------------+------------------------------------------+
+
+    所以：**不要**把 ``acc_avg_celltype`` / ``acc_avg_exp`` 当成 WILDS 的
+    ``acc_avg``；只有 ``acc`` / ``acc_pooled`` 与它同义。
     """
     labels_arr = np.asarray(labels)
     mapped = lut[labels_arr] if lut is not None else labels_arr.astype(np.int64)
@@ -277,8 +329,10 @@ def compute_metrics(preds, labels, cell_types, lut=None):
     for g in np.unique(cell_types):
         m = cell_types == g
         per_group[str(g)] = float(hit[m].mean())
+    pooled = float(hit.mean())
     res = {
-        "acc": float(hit.mean()),
+        "acc": pooled,
+        "acc_pooled": pooled,
         "acc_covered": float(hit[mapped >= 0].mean()) if (mapped >= 0).any() else float("nan"),
         "f1_macro": float(f1_score(labels_ext, preds, average="macro", zero_division=0)),
         "balanced_acc": float(balanced_accuracy_score(labels_ext, preds)),
@@ -286,12 +340,81 @@ def compute_metrics(preds, labels, cell_types, lut=None):
         "acc_avg_celltype": float(np.mean(list(per_group.values()))),
     }
     res.update({f"acc_ct_{k}": v for k, v in sorted(per_group.items())})
+
+    if experiments is not None:
+        exp_arr = np.asarray(experiments)
+        per_exp = {}
+        for g in np.unique(exp_arr):
+            m = exp_arr == g
+            per_exp[str(g)] = float(hit[m].mean())
+        res["acc_avg_exp"] = float(np.mean(list(per_exp.values())))
+        res["acc_worst_exp"] = float(min(per_exp.values()))
+        res["n_experiments"] = len(per_exp)
+        res.update({f"acc_exp_{k}": v for k, v in sorted(per_exp.items())})
     return res
+
+
+def per_class_recall(preds, labels, lut, classes, class_names, role_of):
+    """逐类召回表（长表，仅包含测试集中**实际出现**的类）。
+
+    为什么单独统计它：``balanced_acc`` 是这些召回值的**均值**，会把分布形状抹平。
+    在 AL 场景下常见「少数类召回 0.5、绝大多数类召回 0」的双峰，均值会把它伪装成
+    「均匀地差」。未发现的类 ``lut[c] == -1``，召回恒为 0（与严格口径一致）。
+    """
+    labels_arr = np.asarray(labels)
+    mapped = lut[labels_arr] if lut is not None else labels_arr.astype(np.int64)
+    rows = []
+    for cid in classes:
+        m = labels_arr == cid
+        n = int(m.sum())
+        if n == 0:
+            continue
+        tgt = int(mapped[m][0])
+        correct = int(((preds == tgt) & m).sum()) if tgt >= 0 else 0
+        rows.append(
+            {
+                "class_id": int(cid),
+                "sirna": class_names.get(int(cid), ""),
+                "role": role_of.get(int(cid), ""),
+                "n_test": n,
+                "n_correct": correct,
+                "recall": correct / n,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def recall_summary(df):
+    """逐类召回分布的摘要（分位数 + 两个关键计数）。"""
+    if df is None or not len(df):
+        return {}
+    r = df["recall"].to_numpy()
+    return {
+        "n_classes": int(len(r)),
+        "med": float(np.median(r)),
+        "p10": float(np.percentile(r, 10)),
+        "p90": float(np.percentile(r, 90)),
+        "n_zero": int((r == 0).sum()),
+        "n_ge50": int((r >= 0.5).sum()),
+    }
 
 
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
+def _rel(p: Path) -> str:
+    """相对仓库根显示路径；不在仓库内则原样返回。
+
+    `Path.relative_to` 在目标不在子路径下会抛 ValueError（例如 `--out /tmp/...`），
+    而评测输出目录完全允许放在仓库外，所以不能直接用它格式化。
+    """
+    p = Path(p)
+    try:
+        return str(p.relative_to(REPO_ROOT))
+    except ValueError:
+        return str(p)
+
+
 def evaluate_experiment(exp_dir: Path, device, out_dir: Path):
     print(f"\n{'=' * 78}\n实验: {exp_dir.name}\n{'=' * 78}")
     cfg_path = exp_dir / "arg_config.json"
@@ -309,7 +432,13 @@ def evaluate_experiment(exp_dir: Path, device, out_dir: Path):
         return None
     split = json.loads(Path(split_file).read_text(encoding="utf-8"))
     sample_size = int(data_config.get("image_size", 256))
-    n_ind = len(split["class_roles"]["ind_original_class_ids"])
+    ind_ids = list(split["class_roles"]["ind_original_class_ids"])
+    disc_ids = list(split["class_roles"]["discovery_original_class_ids"])
+    n_ind = len(ind_ids)
+    class_names = {int(k): v for k, v in (split.get("class_names") or {}).items()}
+    role_of = {int(c): "InD" for c in ind_ids}
+    role_of.update({int(c): "Discovery" for c in disc_ids})
+    target_classes = [int(c) for c in ind_ids] + [int(c) for c in disc_ids]
     luts, has_promotions = build_label_to_output_luts(exp_dir, n_ind)
     if has_promotions:
         print(f"  提升记录 {len(luts) - 1} 轮；标签→输出索引按 set_map 规则映射")
@@ -344,6 +473,7 @@ def evaluate_experiment(exp_dir: Path, device, out_dir: Path):
     eval_split = data_config.get("eval_split", "id_test")
 
     rows = []
+    per_class_frames = []
     for cycle in sorted(cks):
         n_labeled = l0 + cycle * query
         print(f"\n  cycle {cycle}: {cks[cycle].name}  n_labeled={n_labeled}")
@@ -358,12 +488,24 @@ def evaluate_experiment(exp_dir: Path, device, out_dir: Path):
         for split_name, prefix in (("ood_test", "ood"), ("id_test", "id")):
             ds = evals[split_name]
             preds, labels = predict(model, ds, device, batch_size=128)
-            m = compute_metrics(preds, labels, np.array(ds.cell_types), lut)
+            m = compute_metrics(preds, labels, np.array(ds.cell_types), lut,
+                                experiments=np.array(ds.experiments))
             row.update({f"{prefix}_{k}": v for k, v in m.items()})
+            pc = per_class_recall(preds, labels, lut, target_classes, class_names, role_of)
+            for k, v in recall_summary(pc).items():
+                row[f"{prefix}_rec_{k}"] = v
+            if len(pc):
+                pc.insert(0, "split", split_name)
+                pc.insert(0, "cycle", cycle)
+                per_class_frames.append(pc)
             cts = {k.replace("acc_ct_", ""): round(v, 4)
                    for k, v in m.items() if k.startswith("acc_ct_")}
-            print(f"    [{split_name:8s}] acc={m['acc']:.4f} f1={m['f1_macro']:.4f} "
-                  f"worst_ct={m['acc_worst_celltype']:.4f} per_cell_type={cts}")
+            print(f"    [{split_name:8s}] acc(pooled)={m['acc']:.4f} "
+                  f"avg_exp={m['acc_avg_exp']:.4f} worst_exp={m['acc_worst_exp']:.4f} "
+                  f"worst_ct={m['acc_worst_celltype']:.4f} f1={m['f1_macro']:.4f} "
+                  f"recall(med={row.get(f'{prefix}_rec_med', float('nan')):.3f}, "
+                  f"zero={row.get(f'{prefix}_rec_n_zero', -1)})")
+            print(f"              per_cell_type={cts}")
         row["gen_gap"] = row["id_acc"] - row["ood_acc"]
         rows.append(row)
         del model
@@ -373,7 +515,14 @@ def evaluate_experiment(exp_dir: Path, device, out_dir: Path):
     df = pd.DataFrame(rows)
     out_dir.mkdir(parents=True, exist_ok=True)
     df.to_csv(out_dir / f"{exp_dir.name}.csv", index=False)
-    print(f"\n  -> 写出 {(out_dir / (exp_dir.name + '.csv')).relative_to(REPO_ROOT)}")
+    print(f"\n  -> 写出 {_rel(out_dir / (exp_dir.name + '.csv'))}")
+    if per_class_frames:
+        pc_df = pd.concat(per_class_frames, ignore_index=True)
+        pc_path = out_dir / f"{exp_dir.name}_per_class_recall.csv"
+        pc_df.to_csv(pc_path, index=False)
+        print(f"  -> 逐类召回 {_rel(pc_path)} "
+              f"({pc_df['cycle'].nunique()} 轮 × {pc_df['split'].nunique()} split × "
+              f"{pc_df['class_id'].nunique()} 类，共 {len(pc_df)} 行)")
     return df
 
 
@@ -404,7 +553,7 @@ def make_plots(all_df: pd.DataFrame, out_dir: Path):
     fig.tight_layout()
     path = out_dir / "al_curve.png"
     fig.savefig(path, dpi=140)
-    print(f"[OK] 曲线: {path.relative_to(REPO_ROOT)}")
+    print(f"[OK] 曲线: {_rel(path)}")
 
 
 def resolve_path(p) -> Path:
@@ -447,8 +596,10 @@ def main() -> int:
 
     all_df = pd.concat(dfs, ignore_index=True)
     all_df.to_csv(out_dir / "all_cycles.csv", index=False)
-    keys = [c for c in ("ood_acc", "id_acc", "ood_acc_worst_celltype",
-                        "ood_f1_macro", "gen_gap") if c in all_df.columns]
+    keys = [c for c in ("ood_acc", "id_acc",
+                        "ood_acc_avg_exp", "ood_acc_worst_exp",
+                        "ood_acc_worst_celltype", "ood_f1_macro", "gen_gap",
+                        "ood_rec_n_zero", "id_rec_n_zero") if c in all_df.columns]
     print(f"\n{'=' * 78}\n汇总（按 n_labeled 取均值）\n{'=' * 78}")
     print(all_df.groupby("n_labeled")[keys].mean().round(4).to_string())
     print(f"\n实验目录数: {all_df['experiment'].nunique()}")

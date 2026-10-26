@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import re
 import sys
 from collections import Counter
@@ -41,7 +42,35 @@ if str(ROOT) not in sys.path:
 from exp.rxrx1.common.splits import load_split  # noqa: E402
 from exp.rxrx1.common.rxrx1_dataset import build_pool_and_splits  # noqa: E402
 
-T_E = 5  # 提升阈值（expanding_th）
+# 协议默认值（仅在 run 的 arg_config.json 缺失时使用）。
+# 不要在分析函数里写死 1000 / 5：smoke 的 query_size=200、expanding_th=2，
+# 换 ResNet-50 正式跑也可能调整；写死会直接断言失败或静默算错提升轮次。
+DEFAULT_QUERY_SIZE = 1000
+DEFAULT_EXPANDING_TH = 5
+
+
+def _rel(p: Path) -> str:
+    """相对仓库根显示；不在仓库内则原样返回（--out 允许指到 /tmp）。"""
+    p = Path(p)
+    try:
+        return str(p.relative_to(ROOT))
+    except ValueError:
+        return str(p)
+
+
+def run_params(run_dir: Path) -> dict:
+    """从 run 目录的 arg_config.json 读本 run 的协议参数。"""
+    cfg = {}
+    p = Path(run_dir) / "arg_config.json"
+    if p.exists():
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            cfg = {}
+    return {
+        "query_size": int(cfg.get("query_size", DEFAULT_QUERY_SIZE)),
+        "expanding_th": int(cfg.get("expanding_th", DEFAULT_EXPANDING_TH)),
+    }
 
 
 def load_selections(run_dir: Path):
@@ -70,18 +99,31 @@ def hits_analysis(run_dir: Path, split, image_root: Path):
     d_ids = np.unique(targets[targets >= n_ind])
     pool_cnt = {int(c): int((targets == c).sum()) for c in d_ids}
 
+    params = run_params(run_dir)
+    q = params["query_size"]
+    t_e = params["expanding_th"]
     sels = load_selections(run_dir)
     hits, first, prom = Counter(), {}, {}
     new_per_sel = []
     for r, sel in enumerate(sels, start=1):
-        assert len(sel) == 1000, f"第 {r} 轮选择长度 {len(sel)} != 1000"
+        # 注意：**不能**断言 == query_size。JODA 过滤掉 far-OOD 候选后，
+        # 若剩余候选不足 query_size，实际选中数会少于请求数（属正常行为，
+        # 例如冒烟 cycle 1 的 precision=0.845 → 只选出 175/200）。
+        # 只有"多于请求数"才说明 selected_idx 解析出错。
+        if len(sel) > q:
+            raise AssertionError(
+                f"第 {r} 轮选择长度 {len(sel)} > query_size {q}（selected_idx 解析可能出错）"
+            )
+        if len(sel) < q:
+            print(f"  [NOTE] 第 {r} 轮实际选中 {len(sel)} < query_size {q}"
+                  f"（过滤后候选不足，正常）")
         st = targets[np.asarray(sel)]
         c = Counter(int(x) for x in st if x >= n_ind)
         new = []
         for cid, k in c.items():
             hits[cid] += k
             first.setdefault(cid, r)
-            if hits[cid] >= T_E and cid not in prom:
+            if hits[cid] >= t_e and cid not in prom:
                 prom[cid] = r
                 new.append(cid)
         new_per_sel.append(new)
@@ -166,7 +208,8 @@ def main() -> int:
         import torch
         from torch.utils.data import DataLoader
 
-        from exp.rxrx1.common.eval_offline import load_checkpoint, pick_device
+        from exp.rxrx1.common.eval_offline import (
+            load_checkpoint, model_name_from_run, pick_device)
         from exp.rxrx1.common.rxrx1_dataset import RxRx1ImageListDataset, split_records
         from exp.rxrx1.common.transforms import EVAL_TRANSFORM
 
@@ -178,9 +221,12 @@ def main() -> int:
 
         device = pick_device("auto", need_gb=3.0)
         ck = run_dir / "checkpoint.model"
-        model = load_checkpoint(ck, device, "Resnet18FL", C)
+        # 骨干名从 arg_config.json 读，不写死：换 ResNet-50 后硬编码会 size mismatch
+        backbone = model_name_from_run(run_dir)
+        model = load_checkpoint(ck, device, backbone, C)
         head = int(model.clsmodel.linear.weight.shape[0])
         print(f"\n### B 部分（逐类准确率）· {run_dir.name}")
+        print(f"  backbone={backbone}（读自 arg_config.json）")
         print(f"checkpoint head={head} vs 日志重建 C={C} ->",
               "OK" if head == C else "!! 不一致")
 
@@ -238,7 +284,7 @@ def main() -> int:
 
     out_csv = out_dir / f"{run_dir.name}_dynamics.csv"
     dfa.to_csv(out_csv, index=False)
-    print(f"\n[OK] 逐类明细 -> {out_csv.relative_to(ROOT)}")
+    print(f"\n[OK] 逐类明细 -> {_rel(out_csv)}")
     return 0
 
 

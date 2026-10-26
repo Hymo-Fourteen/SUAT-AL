@@ -38,13 +38,18 @@ def main() -> int:
     ap.add_argument("--split", default="exp/rxrx1/exp1_osal/configs/splits/B60_s0.json")
     ap.add_argument("--image-root", default="data/wilds/rxrx1_v1.0")
     ap.add_argument("--analysis-dir", default="exp/rxrx1/exp1_osal/results/_analysis")
-    ap.add_argument("--out", default=None)
+    ap.add_argument("--out", default=None, help="合并后的「能量 × 发现轮次」表路径")
+    ap.add_argument("--dynamics-joda", default=None,
+                    help="JODA 的 *_dynamics.csv（默认按 ckpt 所在 run tag 推导）")
+    ap.add_argument("--dynamics-random", default=None,
+                    help="Random 的 *_dynamics.csv（默认把 tag 里的 _joda_ 换成 _random_）")
     args = ap.parse_args()
 
     import torch
     from torch.utils.data import DataLoader
 
-    from exp.rxrx1.common.eval_offline import load_checkpoint, pick_device
+    from exp.rxrx1.common.eval_offline import (
+        load_checkpoint, model_name_from_run, pick_device)
     from exp.rxrx1.common.rxrx1_dataset import RxRx1ImageListDataset
     from exp.rxrx1.common.transforms import EVAL_TRANSFORM
 
@@ -58,8 +63,10 @@ def main() -> int:
     n_ind = len(split["class_roles"]["ind_original_class_ids"])
 
     device = pick_device("auto", need_gb=3.0)
-    model = load_checkpoint(ckpt, device, "Resnet18FL", num_classes=int(targets.max()) + 1)
-    print(f"checkpoint: {ckpt.name}  设备: {device}")
+    # 骨干名从 checkpoint 所在 run 目录的 arg_config.json 读，不写死
+    backbone = model_name_from_run(ckpt.parent)
+    model = load_checkpoint(ckpt, device, backbone, num_classes=int(targets.max()) + 1)
+    print(f"checkpoint: {ckpt.name}  backbone={backbone}  设备: {device}")
 
     ds = RxRx1ImageListDataset(records, image_root=image_root,
                                transform=EVAL_TRANSFORM, use_memmap="auto")
@@ -90,8 +97,32 @@ def main() -> int:
     df = pd.DataFrame(rows)
 
     ana = ROOT / args.analysis_dir
-    j = pd.read_csv(ana / "exp1_joda_b60_s0_done_dynamics.csv")
-    r = pd.read_csv(ana / "exp1_random_b60_s0_dynamics.csv")
+
+    # 先把逐类能量表落盘：这部分才是本脚本的主要产物，不能因为
+    # 第二部分（需要外部 dynamics CSV）缺文件而丢掉。
+    out_probe = ana / f"energy_probe_{ckpt.stem}.csv"
+    out_probe.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out_probe, index=False)
+    print(f"[OK] 逐类能量表 -> {out_probe}  ({len(df)} 个 D 类)")
+
+    # 第二部分：与发现动力学做相关分析。
+    # 文件名不能写死：换 run tag（如 ResNet-50 的 exp1_joda_b60_r50fl_s0）后就对不上了。
+    dyn_j = (Path(args.dynamics_joda) if args.dynamics_joda
+             else ana / f"{ckpt.parent.name}_dynamics.csv")
+    rand_tag = ckpt.parent.name.replace("_joda_", "_random_")
+    dyn_r = (Path(args.dynamics_random) if args.dynamics_random
+             else ana / f"{rand_tag}_dynamics.csv")
+    missing = [p for p in (dyn_j, dyn_r) if not p.exists()]
+    if missing:
+        print("\n[SKIP] 跳过「能量 × 发现轮次」相关分析：缺少")
+        for p in missing:
+            print(f"         {p}")
+        print("         先跑：python exp/rxrx1/exp1_osal/scripts/analyze_discovery_dynamics.py"
+              f" --run {ckpt.parent.name} --split {args.split}")
+        print("         或用 --dynamics-joda / --dynamics-random 显式指定。")
+        return 0
+    j = pd.read_csv(dyn_j)
+    r = pd.read_csv(dyn_r)
     m = df.merge(j[["cid", "first_hit", "promote", "hits_end"]], on="cid") \
           .merge(r[["cid", "first_hit", "promote"]], on="cid", suffixes=("_j", "_r"))
 
@@ -141,9 +172,10 @@ def main() -> int:
                         rand_n=len(gR), rand_E=round(gR.energy_mean.mean(), 4) if len(gR) else None))
     print(pd.DataFrame(tab).to_string(index=False))
 
-    out = Path(args.out) if args.out else ana / f"energy_probe_{ckpt.stem}.csv"
+    out = Path(args.out) if args.out else ana / f"energy_trend_{ckpt.stem}.csv"
+    out.parent.mkdir(parents=True, exist_ok=True)
     m.to_csv(out, index=False)
-    print(f"\n[OK] -> {out.relative_to(ROOT)}")
+    print(f"\n[OK] -> {out}")
     return 0
 
 
