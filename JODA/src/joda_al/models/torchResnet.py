@@ -293,6 +293,12 @@ def _resnet(
     }
     model = ResNet(block, layers, **kwargs)
     model.num_channels = num_channels[arch]
+    # ResNet.__init__ 把 embDim 硬编码成 512（对 ResNet18/34 是对的），
+    # 但 ResNet50/101 的 pooled 特征是 2048 维。BADGE 的
+    # ClassificationHandler.compute_gradient_embeddings 用 get_embedding_dim()
+    # 预分配 numpy 缓冲区，维度不符会静默错位而不是报错，所以这里按 arch 修正。
+    # 对 resnet18/resnet34 取值仍是 512 -> 无行为变化。
+    model.embDim = num_channels[arch][-1]
     if pretrained:
         state_dict = load_state_dict_from_url(model_urls[arch], model_dir="../Model_Weights", progress=progress)
         model.load_state_dict(state_dict)
@@ -555,6 +561,24 @@ def ResNet18FL(num_classes=10, use_softmax=False, pretrained=True, progress=True
 def ResNet18base(num_classes = 10, use_softmax=False, pretrained=True,progress=True,only_features=False):
     resnet = _resnet("resnet18", BasicBlock, [2, 2, 2, 2], pretrained=pretrained, progress=progress,only_features=only_features)
     return resnet
+
+
+def ResNet50FL(num_classes=10, use_softmax=False, pretrained=True, progress=True):
+    """torchvision 风格 ResNet50 + **单层线性头**（2048 -> C）。
+
+    与 `ResNet18FL` 完全对称，只把 backbone 换成 Bottleneck[3,4,6,3]：
+      ResNet50FL -> LinearHead(2048) : 2048 -> C
+    backbone 为 torchvision 风格（stride-2 stem + maxpool），
+    256x256 输入下 4 个 stage 的空间尺寸与 ResNet18 相同（64/32/16/8），
+    但通道数翻倍（256/512/1024/2048）。
+
+    为什么需要它：WILDS 的 RxRx1 基准统一用 **ResNet50**，本地用 ResNet18 跑出的
+    结果无法与文献口径直接比较，故提供同构的 50 变体用于重跑。
+    """
+    resnet = _resnet("resnet50", Bottleneck, [3, 4, 6, 3],
+                     pretrained=pretrained, progress=progress, only_features=True)
+    cls = LinearHead(2048, num_classes, use_softmax)
+    return ResNetCls(resnet, cls)
 
 
 def ResNet34(num_classes = 10,use_softmax=False,pretrained=True,progress=True):

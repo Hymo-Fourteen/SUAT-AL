@@ -165,6 +165,15 @@ def classification_model_factory(
             pretrained=training_config["pretrained"],
             progress=True,
         )
+    elif training_config["model"] == "Resnet50FL":
+        # 与 Resnet18FL 完全对称，只把 backbone 换成 ResNet50(Bottleneck[3,4,6,3])，
+        # 头接 2048d avgpool 特征。WILDS 的 RxRx1 基准用 ResNet50，
+        # 此变体用于把结果对齐到文献口径（本地此前用 Resnet18FL）。
+        task_model = torchResnet.ResNet50FL(
+            num_classes=dataset_config["num_classes"],
+            pretrained=training_config["pretrained"],
+            progress=True,
+        )
     elif training_config["model"] == "Resnet18Cls":
         task_model = resnet.ResNet18Cls(num_classes=dataset_config["num_classes"],norm_layer_type=norm_layer_type,**training_config["model_configuration"])
     elif training_config["model"] == "Resnet34":

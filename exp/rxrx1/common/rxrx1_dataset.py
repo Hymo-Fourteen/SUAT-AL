@@ -386,7 +386,15 @@ def feature_sizes(sample_size: int = DEFAULT_SAMPLE_SIZE) -> Dict[str, List[int]
     spatial = [size // 4, size // 8, size // 16, size // 32]
     return {
         model: list(spatial)
-        for model in ("Resnet18", "Resnet18T", "Resnet18FL", "Resnet34", "Resnet50")
+        for model in (
+            "Resnet18",
+            "Resnet18T",
+            "Resnet18F",
+            "Resnet18FL",
+            "Resnet34",
+            "Resnet50",
+            "Resnet50FL",
+        )
     }
 
 

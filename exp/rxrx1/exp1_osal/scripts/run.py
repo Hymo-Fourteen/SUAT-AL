@@ -74,8 +74,11 @@ def parse_args():
     ap.add_argument("--seed", type=int, default=0, help="JODA 运行 seed（选择/训练的 RNG）")
     ap.add_argument("--tag", default=None,
                     help="实验目录名；默认 exp1_<method>_<smoke|scheme>_s<seed>")
-    ap.add_argument("--model", default="Resnet18FL",
-                    help="模型（默认 Resnet18FL：单层线性头，见 notes.md §2.26.1）")
+    ap.add_argument("--model", default="Resnet50FL",
+                    help="模型（默认 Resnet50FL：torchvision 风格 ResNet50 + 单层线性头 2048->C）。"
+                         "WILDS 的 RxRx1 基准用 ResNet50，故默认对齐到 50；"
+                         "历史 ResNet18 结果用 --model Resnet18FL 复现。"
+                         "换模型前先跑 scripts/check_model.py 自检")
     ap.add_argument("--cycles", type=int, default=None)
     ap.add_argument("--query-size", type=int, default=None)
     ap.add_argument("--num-epochs", type=int, default=None)
@@ -109,14 +112,26 @@ def parse_args():
 # --------------------------------------------------------------------------- #
 # 配置构建
 # --------------------------------------------------------------------------- #
+def _model_tag(model: str) -> str:
+    """模型名 -> 实验目录用的短标识（Resnet18FL -> r18fl，Resnet50FL -> r50fl）。
+
+    为什么目录名必须带骨干：历史 tag（`exp1_<method>_b60_s<seed>`）不包含模型名，
+    换骨干跑到同一个 tag 会覆盖/撞上旧结果（2026-10-20 已实际发生过：
+    ResNet-50 的跑写进了 ResNet-18 的 tag）。
+    """
+    m = model.lower()
+    return "r" + m[len("resnet"):] if m.startswith("resnet") else m
+
+
 def build_config(args) -> dict:
     """组装完整的 JODA 配置（experiment_config + training_config）。"""
     if args.smoke:
         split_name = f"smoke_s{args.split_seed}"
-        default_tag = f"exp1_{args.method.lower()}_smoke_s{args.seed}"
+        default_tag = f"exp1_{args.method.lower()}_smoke_{_model_tag(args.model)}_s{args.seed}"
     else:
         split_name = f"{args.scheme}_s{args.split_seed}"
-        default_tag = f"exp1_{args.method.lower()}_{args.scheme.lower()}_s{args.seed}"
+        default_tag = (f"exp1_{args.method.lower()}_{args.scheme.lower()}_"
+                       f"{_model_tag(args.model)}_s{args.seed}")
     split_file = EXP_DIR / "configs" / "splits" / f"{split_name}.json"
     if not split_file.is_file():
         raise FileNotFoundError(
@@ -148,9 +163,10 @@ def build_config(args) -> dict:
         query_size = args.query_size if args.query_size is not None else 1000
         num_epochs = args.num_epochs if args.num_epochs is not None else 100
         num_workers = args.num_workers if args.num_workers is not None else 8
-        # ★ batch 必须 <= 32：本机 /dev/shm 仅 2.0 GB，worker 经共享内存传 batch；
-        #   batch=64 时「训练+验证」两个 loader 峰值 ≈1.6 GB，几轮后 SIGBUS
-        #   （见 notes.md §2.26.2）。
+        # batch 保持 32：
+        #   1) 与已完成的 ResNet18 臂口径一致，便于对比（换模型时不应同时换 batch）；
+        #   2) 本机 /dev/shm 已从 2 GB 变为 189 GB，旧的 SIGBUS 约束已不适用，
+        #      但共享 GPU 上保守一些更安全（见 notes.md §2.26.2 与阶段报告）。
         batch_size = args.batch_size if args.batch_size is not None else 32
         expanding_th = args.expanding_th if args.expanding_th is not None else 5
         eval_frequency = args.eval_frequency if args.eval_frequency is not None else 5
@@ -278,6 +294,7 @@ def build_config(args) -> dict:
         "_meta": {
             "method": args.method,
             "model": args.model,
+            "tag": tag,
             "smoke": bool(args.smoke),
             "split_name": split_name,
             "n_ind_classes": n_ind,
