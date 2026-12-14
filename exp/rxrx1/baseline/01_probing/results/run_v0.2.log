@@ -1,0 +1,73 @@
+==============================================================================
+01 · Probing — 冻结特征线性探针
+==============================================================================
+device=cuda  model=DinoV3B
+InD 类别数=696（source: exp/rxrx1/baseline/configs/ind696.json）
+metadata 行数=125510  splits={'pool': 40612, 'id_test': 40612, 'ood_val': 9854, 'ood_test': 34432}
+  pool      样本= 26018  experiment=33
+  id_test   样本= 26018  experiment=33
+  ood_test  样本= 22064  experiment=14
+
+加载 backbone（冻结）…
+  embDim=768  可训练参数=535224
+
+[imagenet] pool: 复用缓存 imagenet_pool.npz (26018, 768)
+
+[imagenet] id_test: 复用缓存 imagenet_id_test.npz (26018, 768)
+
+[imagenet] ood_test: 复用缓存 imagenet_ood_test.npz (22064, 768)
+
+[imagenet] 分类器 proj=linear  X=(26018, 768) C=696 epochs=200 lr=0.01 wd=0.0
+  [imagenet|linear      |id_test ] acc=0.0833 bal=0.0599 f1m=0.0544 worst_exp=0.0203 zero=294
+      参考(训练集) acc=0.4633  z' 各向异性=0.891 余弦=+0.793 kNN1=0.0207
+  [imagenet|linear      |ood_test] acc=0.0776 bal=0.0553 f1m=0.0522 worst_exp=0.0147 zero=314
+      参考(训练集) acc=0.4633  z' 各向异性=0.891 余弦=+0.793 kNN1=0.0207
+
+[imagenet] 分类器 proj=p256  X=(26018, 768) C=696 epochs=200 lr=0.01 wd=0.0
+  [imagenet|p256        |id_test ] acc=0.0773 bal=0.0623 f1m=0.0634 worst_exp=0.0190 zero=203
+      参考(训练集) acc=1.0000  z' 各向异性=0.532 余弦=+0.283 kNN1=0.0400
+  [imagenet|p256        |ood_test] acc=0.0671 bal=0.0531 f1m=0.0549 worst_exp=0.0128 zero=287
+      参考(训练集) acc=1.0000  z' 各向异性=0.532 余弦=+0.283 kNN1=0.0400
+
+[imagenet] 分类器 proj=p512-256  X=(26018, 768) C=696 epochs=200 lr=0.01 wd=0.0
+  [imagenet|p512-256    |id_test ] acc=0.0671 bal=0.0531 f1m=0.0545 worst_exp=0.0127 zero=239
+      参考(训练集) acc=1.0000  z' 各向异性=0.390 余弦=+0.149 kNN1=0.0560
+  [imagenet|p512-256    |ood_test] acc=0.0586 bal=0.0457 f1m=0.0476 worst_exp=0.0141 zero=298
+      参考(训练集) acc=1.0000  z' 各向异性=0.390 余弦=+0.149 kNN1=0.0560
+
+[imagenet] 分类器 proj=p512-512  X=(26018, 768) C=696 epochs=200 lr=0.01 wd=0.0
+  [imagenet|p512-512    |id_test ] acc=0.0757 bal=0.0603 f1m=0.0616 worst_exp=0.0139 zero=243
+      参考(训练集) acc=1.0000  z' 各向异性=0.390 余弦=+0.150 kNN1=0.0493
+  [imagenet|p512-512    |ood_test] acc=0.0634 bal=0.0491 f1m=0.0506 worst_exp=0.0135 zero=296
+      参考(训练集) acc=1.0000  z' 各向异性=0.390 余弦=+0.150 kNN1=0.0493
+
+[imagenet] 分类器 proj=p1024-256  X=(26018, 768) C=696 epochs=200 lr=0.01 wd=0.0
+  [imagenet|p1024-256   |id_test ] acc=0.0619 bal=0.0482 f1m=0.0486 worst_exp=0.0139 zero=260
+      参考(训练集) acc=1.0000  z' 各向异性=0.421 余弦=+0.180 kNN1=0.0733
+  [imagenet|p1024-256   |ood_test] acc=0.0564 bal=0.0442 f1m=0.0449 worst_exp=0.0135 zero=310
+      参考(训练集) acc=1.0000  z' 各向异性=0.421 余弦=+0.180 kNN1=0.0733
+
+[imagenet] 分类器 proj=p1024-512-256  X=(26018, 768) C=696 epochs=200 lr=0.01 wd=0.0
+  [imagenet|p1024-512-256|id_test ] acc=0.0463 bal=0.0345 f1m=0.0341 worst_exp=0.0038 zero=338
+      参考(训练集) acc=0.8605  z' 各向异性=0.311 余弦=+0.098 kNN1=0.0960
+  [imagenet|p1024-512-256|ood_test] acc=0.0388 bal=0.0273 f1m=0.0273 worst_exp=0.0103 zero=426
+      参考(训练集) acc=0.8605  z' 各向异性=0.311 余弦=+0.098 kNN1=0.0960
+
+==============================================================================
+    norm          proj    split  n_samples  train_acc      acc  balanced_acc  f1_macro  acc_avg_exp  acc_worst_exp  n_zero_recall  proj_dim  proj_aniso  proj_cos_mean  proj_knn1
+imagenet        linear  id_test      26018   0.463256 0.083250      0.059877  0.054370     0.083285       0.020279            294       768    0.890895       0.792989   0.020667
+imagenet        linear ood_test      22064   0.463256 0.077638      0.055278  0.052169     0.077560       0.014744            314       768    0.890895       0.792989   0.020667
+imagenet          p256  id_test      26018   1.000000 0.077293      0.062331  0.063376     0.077313       0.019011            203       256    0.532381       0.282991   0.040000
+imagenet          p256 ood_test      22064   1.000000 0.067123      0.053110  0.054903     0.067056       0.012821            287       256    0.532381       0.282991   0.040000
+imagenet      p512-256  id_test      26018   1.000000 0.067069      0.053123  0.054501     0.067090       0.012674            239       256    0.390022       0.149419   0.056000
+imagenet      p512-256 ood_test      22064   1.000000 0.058648      0.045748  0.047598     0.058593       0.014103            298       256    0.390022       0.149419   0.056000
+imagenet      p512-512  id_test      26018   1.000000 0.075717      0.060294  0.061587     0.075739       0.013942            243       512    0.389976       0.149678   0.049333
+imagenet      p512-512 ood_test      22064   1.000000 0.063361      0.049055  0.050575     0.063304       0.013462            296       512    0.389976       0.149678   0.049333
+imagenet     p1024-256  id_test      26018   1.000000 0.061880      0.048168  0.048559     0.061903       0.013942            260       256    0.420742       0.179516   0.073333
+imagenet     p1024-256 ood_test      22064   1.000000 0.056427      0.044248  0.044938     0.056370       0.013462            310       256    0.420742       0.179516   0.073333
+imagenet p1024-512-256  id_test      26018   0.860520 0.046314      0.034510  0.034109     0.046336       0.003802            338       256    0.310554       0.097568   0.096000
+imagenet p1024-512-256 ood_test      22064   0.860520 0.038751      0.027322  0.027320     0.038714       0.010256            426       256    0.310554       0.097568   0.096000
+==============================================================================
+-> exp/rxrx1/baseline/01_probing/results/probe_matrix.csv
+-> exp/rxrx1/baseline/01_probing/results/probe_matrix.md
+总耗时 8.2 分钟

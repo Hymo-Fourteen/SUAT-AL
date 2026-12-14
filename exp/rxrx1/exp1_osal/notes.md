@@ -1554,3 +1554,83 @@ P1a 的池里**没有任何 label<0 的样本**（协议规定"不掺 far-OOD"�
 自检结果：18FL 11.7M / pooled 512 / SA 960 维；50FL 25.6M / pooled 2048 / SA 3840 维；
 **两者 `layer_selection` 命中的层键名完全一致**（`AdaptiveAvgPool2d-1, Sequential-1/2/3`）→ 现有 `sigmoids` 可复用。
 GPU 冒烟 `exit=0`（1m59s）；全量首跑因 GPU 被他人 97% 占用（40.8 s/epoch）而按用户要求中止。
+
+---
+
+## 2.39 DINOv3 接入与 JodaLite（去 NAC）实现（2026-12-03 / 12-06）
+
+### 2.39.1 为什么换 DINOv3，以及为什么必须去掉 NAC
+
+用户决定阶段一改用 **DINOv3** 作为 backbone（替代 ResNet-18/50），理由是 ResNet18
+那次的绝对准确率只有 2%，无法支撑「JODA 是否有效」的结论。
+
+但 NAC（Neuron Activation Coverage）在 ViT 上**跑不通**，且失效方式很隐蔽：
+
+| 前提 | CNN 上成立 | ViT 上实际 |
+|---|---|---|
+| `layer_selection` 硬编码 | `AdaptiveAvgPool2d-1` + `Sequential-1/2/3` + `Linear-1` | **一个都不存在**（ViT 有 49 个 `Linear`，`Linear-1` 是首个 block 的 qkv，不是分类头） |
+| `if len(output.size()) == 4` 才做增强 | Conv 输出是 4D | ViT 中间层是 3D `(N, tokens, D)`，**全部跳过**增强 |
+| `sig_alpha` 按 `dataset` 查表 | 只认 cifar10/100/imagenet | 其它字符串 → `NameError` |
+
+**关键**：`get_layer_output_nac` **不会抛错**——硬编码名单里的 `Linear-1` 恰好命中
+了 ViT 的某个 Linear，函数正常返回一个只含 `Linear-*` 的字典。真正的崩溃发生在
+消费端 `SisomLogic.calculate`：
+
+```python
+if "Linear" in layer_name and self.use_nac:
+    continue          # 全部被跳过
+SA_batch = torch.cat(SA_batch, 1)   # → torch.cat([]) 报错
+```
+
+这条路径已写进 `check_model.py` 的 DINOv3 分支作为**断言**（断言「可用非 Linear
+层数为 0」，而不是断言抛异常）。
+
+### 2.39.2 JodaLite 的定义（命名纪律）
+
+`JodaLite` = JODA 去掉 NAC 特征增强，**只保留**：
+
+* energy ``E(x) = -logsumexp(logits)``（与 `get_energy_score` 一致）
+* energy 上的 Youden-J 最优阈值过滤（同 `estimate_ood_threshold`，`sep_metric="energy"`）
+* Eq.(4) 类平衡（同 `apply_class_balance`）
+
+与论文 Eq.3 的唯一差异是选择分数里没有 ``Q`` 项：
+
+$$\hat m(x)=\min(m_{avg},1)E(x)+\max(1-m_{avg},0)Q(x)$$
+
+⚠️ **报告与图注中必须写作 `JodaLite`，不得与 `Joda` 混称。** 这不是原版 JODA。
+
+实现：`JODA/src/joda_al/Selection_Methods/Coverage_Based_Methods/energy_balance.py`
+（`EnergyBalanceQuery`，keywords = `["JodaLite", "EnergyBalance"]`）。
+放在 JODA 包路径下是为了被 `SelectionMethodFactor` 的 `pkgutil` 自动发现。
+
+### 2.39.3 DINOv3 接入细节
+
+* 变体：`DinoV3S/B/L` → `vit_{small,base,large}_patch16_dinov3.lvd1689m`
+* **patch = 16**（DINOv2 是 14）；RxRx1 的 256**正好整除**，无需 resize
+* 权重缓存：`/data/yuxuan/models/hf_cache`（`dinov3._ensure_cache()` 在未设置
+  `HF_HOME` 时自动指向；已实测 ViT-B 328 MB）
+* 依赖：`timm>=1.0.31`（原 0.9.2 无 DINOv3）。**副作用**：`segmentation-models-pytorch
+  0.3.3` 声明 `timm==0.9.2` 冲突，但 JODA 只在 `SemanticSegmentation/loss_functions.py`
+  用 SMP 的 losses（不涉及其 timm encoder），分类链路不受影响
+* `forward` 返回 `(logits, features, [4 个 (N,D,16,16)])`，与 ResNet 家族同构
+* 冻结时重写 `train()`：强制 backbone 保持 `eval`，避免 DropPath 造成特征抖动
+* `embDim` = 768（B）/ 384（S）/ 1024（L）
+
+### 2.39.4 验证矩阵（全部 CPU）
+
+| 项 | 结果 |
+|---|---|
+| `compileall` 全部改动文件 | ✅ |
+| `check_model.py --model DinoV3B` | ✅ exit=0（含冻结断言、patch 整除、单尺度 16×16、NAC 不可用） |
+| `check_model.py --model Resnet18FL` | ✅ exit=0（无回归） |
+| `SelectionMethodFactor` 发现 `JodaLite` | ✅ `EnergyBalanceQuery` |
+| 选择器行为（假模型 4 个用例） | ✅ 无 OOD→不过滤；有 OOD→拟合阈值；类平衡生效；索引映射正确 |
+| `run.py --smoke --method {JodaLite,Random} --dry-run` | ✅ tag = `exp1_{jodalite,random}_smoke_dv3b_s0` |
+| **端到端 CPU 冒烟**（cycles=1, epochs=1, q=10, batch=4） | ✅ exit=0；`[JodaLite] selected 10/10`；inD 0.8 / nearOOD 0.2；Precision 1.0 |
+
+### 2.39.5 尚未做的
+
+* 未在 GPU 上跑任何正式实验（等算力，需用户确认）。
+* 原版 `Joda`（带 NAC）在 DINOv3 上仍不可用；若将来要跑「忠实移植」臂，需要
+  给 ViT 写 NAM 适配（3D→2D、补 `sig_alpha`、扩 `layer_size_dict`），见 §2.38 的
+  讨论结论。

@@ -1,0 +1,145 @@
+
+======================================================================
+① 拟合 dataset 归一化统计量（CPU，只用训练 split）
+======================================================================
+
+$ /data/yuxuan/miniconda3/envs/joda-cuda/bin/python /home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/common/build_features.py --fit-norm --fit-samples 8000 --fit-seed 0 --fit-splits train_all --out /home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/feature_extraction/results
+拟合 dataset 归一化统计量：splits=['train_all']  n=8000
+      fit-norm 256/8000
+      fit-norm 1280/8000
+      fit-norm 2304/8000
+      fit-norm 3328/8000
+      fit-norm 4352/8000
+      fit-norm 5376/8000
+      fit-norm 6400/8000
+      fit-norm 7424/8000
+  mean = [0.02741, 0.0586, 0.0422]
+  std  = [0.05905, 0.05616, 0.04287]
+-> /home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/feature_extraction/results/norm_stats.json
+
+======================================================================
+③ 拼接 train_all
+======================================================================
+
+======================================================================
+③ 拼接 train_all
+======================================================================
+
+======================================================================
+③ 拼接 train_all
+======================================================================
+
+======================================================================
+② 提取 norm=instance  splits=['train_site1', 'train_site2', 'val', 'test']  device=cuda
+======================================================================
+
+$ /data/yuxuan/miniconda3/envs/joda-cuda/bin/python /home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/common/build_features.py --norm instance --splits train_site1 train_site2 val test --model DinoV3B --device cuda --batch-size 128 --num-workers 8 --out /home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/feature_extraction/features
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+device=cuda  model=DinoV3B  norm=instance
+输出目录: /home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/feature_extraction/features
+
+加载 backbone（冻结）…
+  embDim=768
+
+[train_site1] 记录 40612 条，experiment=33
+[rxrx1] memmap：命中 40612/40612 条文件记录（MemmapCache(n=125510, 24.68 GB, built=2026-10-20T15:50:35.582379+00:00)）
+      6400/40612  80 img/s  ETA 7.1 min
+      12800/40612  72 img/s  ETA 6.5 min
+      19200/40612  65 img/s  ETA 5.5 min
+      25600/40612  63 img/s  ETA 4.0 min
+      32000/40612  61 img/s  ETA 2.3 min
+      38400/40612  60 img/s  ETA 0.6 min
+      40612/40612  60 img/s  ETA 0.0 min
+      -> train_site1.npz  X=(40612, 768)  类数=1139  116 MB
+
+[train_site2] 记录 40612 条，experiment=33
+[rxrx1] memmap：命中 40612/40612 条文件记录（MemmapCache(n=125510, 24.68 GB, built=2026-10-20T15:50:35.582379+00:00)）
+      6400/40612  59 img/s  ETA 9.6 min
+      12800/40612  59 img/s  ETA 7.9 min
+      19200/40612  63 img/s  ETA 5.7 min
+      25600/40612  66 img/s  ETA 3.8 min
+      32000/40612  64 img/s  ETA 2.3 min
+      38400/40612  62 img/s  ETA 0.6 min
+      40612/40612  62 img/s  ETA 0.0 min
+      -> train_site2.npz  X=(40612, 768)  类数=1139  116 MB
+
+[val] 记录 9854 条，experiment=4
+[rxrx1] memmap：命中 9854/9854 条文件记录（MemmapCache(n=125510, 24.68 GB, built=2026-10-20T15:50:35.582379+00:00)）
+      6400/9854  56 img/s  ETA 1.0 min
+      9854/9854  56 img/s  ETA 0.0 min
+      -> val.npz  X=(9854, 768)  类数=1139  28 MB
+
+[test] 记录 34432 条，experiment=14
+[rxrx1] memmap：命中 34432/34432 条文件记录（MemmapCache(n=125510, 24.68 GB, built=2026-10-20T15:50:35.582379+00:00)）
+      6400/34432  77 img/s  ETA 6.1 min
+      12800/34432  72 img/s  ETA 5.0 min
+      19200/34432  66 img/s  ETA 3.9 min
+      25600/34432  63 img/s  ETA 2.3 min
+      32000/34432  62 img/s  ETA 0.7 min
+      34432/34432  61 img/s  ETA 0.0 min
+      -> test.npz  X=(34432, 768)  类数=1139  98 MB
+
+总耗时 34.9 分钟
+-> /home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/feature_extraction/features
+
+======================================================================
+② 提取 norm=dataset  splits=['train_site1', 'train_site2', 'val', 'test']  device=cuda
+======================================================================
+
+$ /data/yuxuan/miniconda3/envs/joda-cuda/bin/python /home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/common/build_features.py --norm dataset --splits train_site1 train_site2 val test --model DinoV3B --device cuda --batch-size 128 --num-workers 8 --out /home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/feature_extraction/features
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+device=cuda  model=DinoV3B  norm=dataset
+输出目录: /home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/feature_extraction/features
+  dataset norm stats: mean=[0.0274, 0.0586, 0.0422] std=[0.0591, 0.0562, 0.0429]
+
+加载 backbone（冻结）…
+  embDim=768
+
+[train_site1] 记录 40612 条，experiment=33
+[rxrx1] memmap：命中 40612/40612 条文件记录（MemmapCache(n=125510, 24.68 GB, built=2026-10-20T15:50:35.582379+00:00)）
+      6400/40612  63 img/s  ETA 9.0 min
+      12800/40612  71 img/s  ETA 6.5 min
+      19200/40612  67 img/s  ETA 5.3 min
+      25600/40612  64 img/s  ETA 3.9 min
+      32000/40612  62 img/s  ETA 2.3 min
+      38400/40612  61 img/s  ETA 0.6 min
+      40612/40612  61 img/s  ETA 0.0 min
+      -> train_site1.npz  X=(40612, 768)  类数=1139  116 MB
+
+[train_site2] 记录 40612 条，experiment=33
+[rxrx1] memmap：命中 40612/40612 条文件记录（MemmapCache(n=125510, 24.68 GB, built=2026-10-20T15:50:35.582379+00:00)）
+      6400/40612  67 img/s  ETA 8.6 min
+      12800/40612  73 img/s  ETA 6.3 min
+      19200/40612  67 img/s  ETA 5.4 min
+      25600/40612  64 img/s  ETA 3.9 min
+      32000/40612  62 img/s  ETA 2.3 min
+      38400/40612  61 img/s  ETA 0.6 min
+      40612/40612  61 img/s  ETA 0.0 min
+      -> train_site2.npz  X=(40612, 768)  类数=1139  116 MB
+
+[val] 记录 9854 条，experiment=4
+[rxrx1] memmap：命中 9854/9854 条文件记录（MemmapCache(n=125510, 24.68 GB, built=2026-10-20T15:50:35.582379+00:00)）
+      6400/9854  61 img/s  ETA 0.9 min
+      9854/9854  67 img/s  ETA 0.0 min
+      -> val.npz  X=(9854, 768)  类数=1139  28 MB
+
+[test] 记录 34432 条，experiment=14
+[rxrx1] memmap：命中 34432/34432 条文件记录（MemmapCache(n=125510, 24.68 GB, built=2026-10-20T15:50:35.582379+00:00)）
+      6400/34432  80 img/s  ETA 5.8 min
+      12800/34432  66 img/s  ETA 5.5 min
+      19200/34432  62 img/s  ETA 4.1 min
+      25600/34432  61 img/s  ETA 2.4 min
+      32000/34432  60 img/s  ETA 0.7 min
+      34432/34432  60 img/s  ETA 0.0 min
+      -> test.npz  X=(34432, 768)  类数=1139  98 MB
+
+总耗时 34.7 分钟
+-> /home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/feature_extraction/features
+
+======================================================================
+小计
+======================================================================
+
+======================================================================
+③ 拼接 train_all
+======================================================================

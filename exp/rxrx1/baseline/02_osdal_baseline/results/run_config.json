@@ -1,0 +1,32 @@
+{
+ "arms": [
+  "JodaLite",
+  "Random"
+ ],
+ "seeds": [
+  0,
+  1,
+  2
+ ],
+ "cache": "/home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/cache",
+ "ind_config": "/home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/configs/ind696.json",
+ "out": "/home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/02_osdal_baseline/results",
+ "init_per_class": 5,
+ "query_size": 1000,
+ "cycles": 9,
+ "te": 5,
+ "no_ood_filter": false,
+ "no_balance": false,
+ "no_topup": false,
+ "proj_dims": [
+  512,
+  256
+ ],
+ "dropout": 0.6,
+ "lr": 0.01,
+ "weight_decay": 0.05,
+ "epochs": 200,
+ "cls_batch_size": 1024,
+ "patience": 4,
+ "device": "cpu"
+}

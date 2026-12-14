@@ -89,6 +89,7 @@ def main() -> int:
 
     print("\n[1] 构建与基础信息")
     model = classification_model_factory(dataset_config, "Joda", training_config, device)
+    is_vit = args.model.startswith("DinoV3")
     n_params = sum(p.numel() for p in model.parameters())
     print(f"  参数量: {n_params / 1e6:.1f} M")
     print(f"  顶层子模块: {[n for n, _ in model.named_children()]}")
@@ -97,6 +98,13 @@ def main() -> int:
     print(f"  头部: {type(head).__name__}  参数量 {head_params / 1e3:.1f} K")
     check(head_params / 1e3 < 2100, f"头部为轻量单层线性头（{head_params / 1e3:.1f}K 参数，MLP 会远超此值）")
     check(model.get_embedding_dim() > 0, f"get_embedding_dim() = {model.get_embedding_dim()}")
+    if is_vit:
+        n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        print(f"  可训练参数: {n_trainable / 1e3:.1f} K（冻结 backbone 时应≈头部）")
+        check(n_trainable == head_params,
+              f"冻结生效：可训练参数 {n_trainable} 应等于头部参数 {head_params}")
+        check(model.train().backbone.training is False,
+              "train() 后 backbone 仍为 eval（避免 DropPath 造成特征抖动）")
 
     print("\n[2] 前向（{0}x{0}）".format(IMAGE_SIZE))
     model.eval()
@@ -112,28 +120,59 @@ def main() -> int:
     spatial = [tuple(f.shape[2:]) for f in feats]
     channels = [int(f.shape[1]) for f in feats]
     print(f"  stage 通道: {channels}")
-    check(spatial == [(64, 64), (32, 32), (16, 16), (8, 8)],
-          f"4 个 stage 空间尺寸 = {spatial}（应为 64/32/16/8，与 feature_sizes 一致）")
+    if is_vit:
+        patch = 16
+        check(IMAGE_SIZE % patch == 0,
+              f"输入边长 {IMAGE_SIZE} 能被 patch({patch}) 整除（否则 pos_embed 会插值，几何变形）")
+        side = IMAGE_SIZE // patch
+        check(spatial == [(side, side)] * 4,
+              f"ViT 单尺度：4 个输出均为 {side}x{side}，实际 {spatial}")
+    else:
+        check(spatial == [(64, 64), (32, 32), (16, 16), (8, 8)],
+              f"4 个 stage 空间尺寸 = {spatial}（应为 64/32/16/8，与 feature_sizes 一致）")
 
     print("\n[3] SA 特征提取（get_layer_output_nac + 硬编码 layer_selection）")
     nac_keys = list(get_model_layers(model, mode="nac").keys())
-    print(f"  nac 可选层: {nac_keys}")
-    model.eval()
-    # 不加 no_grad：kl_grad 需要梯度
-    layer_out, _ = get_layer_output_nac(
-        model, x[:1], dataset="rxrx1-ta", sigmoids=SIGMOIDS
-    )
-    # 注意：get_layer_output_nac 内部已对 4D 层做了 output.mean((2,3))，
-    # 所以返回的都是 2D (B, C)；这里只需按名字排除 Linear 层即可
-    # （与 build_database 里 `if "Linear" in layer_name and use_nac: continue` 一致）。
-    kept = [k for k in layer_out if "Linear" not in k]
-    sa_channels = sum(int(layer_out[k].shape[1]) for k in kept)
-    print(f"  命中的非 Linear 层: {kept}  ->  SA 通道数 {sa_channels}"
-          f"（形状 {[tuple(layer_out[k].shape) for k in kept]}）")
-    check(len(kept) > 0, "layer_selection 至少命中一个非 Linear 层（否则 SA 特征为空 -> torch.cat([]) 崩）")
-    missing = [k for k in kept if k not in SIGMOIDS]
-    check(not missing, f"sigmoids 覆盖所有保留的非 Linear 层（缺: {missing}）")
-    check(set(kept) <= set(LAYER_SELECTION), "命中的层都在 Joda_logic 硬编码的 layer_selection 里")
+    shown = nac_keys if len(nac_keys) <= 8 else nac_keys[:8] + [f"...共 {len(nac_keys)} 个"]
+    print(f"  nac 可选层: {shown}")
+    if is_vit:
+        # DINOv3 上 NAC 必然不可用。注意它的失效方式很隐蔽：
+        #   get_layer_output_nac **不会抛错**——硬编码名单里的 "Linear-1" 恰好
+        #   命中了 ViT 第一个 block 的 qkv 层（ViT 有 4*12+1=49 个 nn.Linear），
+        #   于是函数返回一个只含 Linear 系的字典；而消费端
+        #   `if "Linear" in layer_name and use_nac: continue` 会把它们全部跳过
+        #   -> SA_batch 为空 -> torch.cat([]) 崩。
+        # 所以这里断言的是「可用非 Linear 层数为 0」这个**根因**，而不是抛错。
+        print("  ViT 结构：预期 NAC 不可用（JodaLite 跳过该步）")
+        try:
+            layer_out, _ = get_layer_output_nac(
+                model, x[:1], dataset="rxrx1-ta", sigmoids=SIGMOIDS)
+            kept = [k for k in layer_out if "Linear" not in k]
+            check(len(kept) == 0,
+                  f"无可用的非 Linear 层（实际 {kept}）—— SA 必为空，坐实 JodaLite 的必要性")
+            if "Linear-1" in layer_out:
+                print("  注意：返回的 'Linear-1' 是首个 block 的 qkv，不是分类头"
+                      "（层名语义在 ViT 上完全错位）")
+        except Exception as exc:  # noqa: BLE001
+            check(True, f"NAC 直接抛错（{type(exc).__name__}: {str(exc)[:60]}）—— JodaLite 必要")
+        print("  根因：硬编码 ResNet 层名 + 只处理 4D 张量 + sig_alpha 只认 cifar10/100/imagenet")
+    else:
+        model.eval()
+        # 不加 no_grad：kl_grad 需要梯度
+        layer_out, _ = get_layer_output_nac(
+            model, x[:1], dataset="rxrx1-ta", sigmoids=SIGMOIDS
+        )
+        # 注意：get_layer_output_nac 内部已对 4D 层做了 output.mean((2,3))，
+        # 所以返回的都是 2D (B, C)；这里只需按名字排除 Linear 层即可
+        # （与 build_database 里 `if "Linear" in layer_name and use_nac: continue` 一致）。
+        kept = [k for k in layer_out if "Linear" not in k]
+        sa_channels = sum(int(layer_out[k].shape[1]) for k in kept)
+        print(f"  命中的非 Linear 层: {kept}  ->  SA 通道数 {sa_channels}"
+              f"（形状 {[tuple(layer_out[k].shape) for k in kept]}）")
+        check(len(kept) > 0, "layer_selection 至少命中一个非 Linear 层（否则 SA 特征为空 -> torch.cat([]) 崩）")
+        missing = [k for k in kept if k not in SIGMOIDS]
+        check(not missing, f"sigmoids 覆盖所有保留的非 Linear 层（缺: {missing}）")
+        check(set(kept) <= set(LAYER_SELECTION), "命中的层都在 Joda_logic 硬编码的 layer_selection 里")
 
     print("\n[4] feature_sizes（lloss 的 GenericLossNet 用）")
     from exp.rxrx1.common.rxrx1_dataset import feature_sizes

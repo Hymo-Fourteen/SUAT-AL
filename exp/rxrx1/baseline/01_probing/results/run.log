@@ -1,0 +1,77 @@
+==============================================================================
+01 · Probing — 冻结特征线性探针
+==============================================================================
+device=cuda  model=DinoV3B
+InD 类别数=696（source: exp/rxrx1/baseline/configs/ind696.json）
+metadata 行数=125510  splits={'pool': 40612, 'id_test': 40612, 'ood_val': 9854, 'ood_test': 34432}
+  pool      样本= 26018  experiment=33
+  id_test   样本= 26018  experiment=33
+  ood_test  样本= 22064  experiment=14
+  ood_val   样本=  6310  experiment=4
+
+加载 backbone（冻结）…
+  embDim=768  可训练参数=535224
+
+[imagenet] pool: 复用缓存 imagenet_pool.npz (26018, 768)
+
+[imagenet] id_test: 复用缓存 imagenet_id_test.npz (26018, 768)
+
+[imagenet] ood_test: 复用缓存 imagenet_ood_test.npz (22064, 768)
+
+[imagenet] ood_val: 复用缓存 imagenet_ood_val.npz (6310, 768)
+  早停验证集 = ood_val（6310 样本，experiment=4）
+
+[imagenet] p512-256|wd=0.05|do=0.5  X=(26018, 768) C=696 opt=adamw epochs=200 lr=0.01
+      早停于 epoch 100（最优 val=0.0664 @ ep80）
+  [p512-256     wd=0.05   do=0.5  | id_test ] acc=0.1159 bal=0.0860 f1m=0.0891 zero=208
+  [p512-256     wd=0.05   do=0.5  | ood_test] acc=0.1066 bal=0.0779 f1m=0.0804 zero=248
+      训练集 acc=0.4687  gap=0.3621
+
+[imagenet] p512-256|wd=0.05|do=0.6  X=(26018, 768) C=696 opt=adamw epochs=200 lr=0.01
+      早停于 epoch 135（最优 val=0.0715 @ ep115）
+  [p512-256     wd=0.05   do=0.6  | id_test ] acc=0.1288 bal=0.0939 f1m=0.1001 zero=205
+  [p512-256     wd=0.05   do=0.6  | ood_test] acc=0.1171 bal=0.0843 f1m=0.0891 zero=236
+      训练集 acc=0.3384  gap=0.2213
+
+[imagenet] p512-256|wd=0.05|do=0.7  X=(26018, 768) C=696 opt=adamw epochs=200 lr=0.01
+      早停于 epoch 125（最优 val=0.0582 @ ep105）
+  [p512-256     wd=0.05   do=0.7  | id_test ] acc=0.1082 bal=0.0704 f1m=0.0765 zero=311
+  [p512-256     wd=0.05   do=0.7  | ood_test] acc=0.1000 bal=0.0629 f1m=0.0667 zero=353
+      训练集 acc=0.1809  gap=0.0809
+
+[imagenet] p512-256|wd=0.1|do=0.5  X=(26018, 768) C=696 opt=adamw epochs=200 lr=0.01
+      早停于 epoch 110（最优 val=0.0677 @ ep90）
+  [p512-256     wd=0.1    do=0.5  | id_test ] acc=0.1194 bal=0.0886 f1m=0.0911 zero=182
+  [p512-256     wd=0.1    do=0.5  | ood_test] acc=0.1056 bal=0.0774 f1m=0.0782 zero=248
+      训练集 acc=0.4400  gap=0.3344
+
+[imagenet] p512-256|wd=0.1|do=0.6  X=(26018, 768) C=696 opt=adamw epochs=200 lr=0.01
+      早停于 epoch 90（最优 val=0.0678 @ ep70）
+  [p512-256     wd=0.1    do=0.6  | id_test ] acc=0.1169 bal=0.0826 f1m=0.0849 zero=234
+  [p512-256     wd=0.1    do=0.6  | ood_test] acc=0.1070 bal=0.0725 f1m=0.0724 zero=285
+      训练集 acc=0.2606  gap=0.1537
+
+[imagenet] p512-256|wd=0.1|do=0.7  X=(26018, 768) C=696 opt=adamw epochs=200 lr=0.01
+      早停于 epoch 155（最优 val=0.0640 @ ep135）
+  [p512-256     wd=0.1    do=0.7  | id_test ] acc=0.1107 bal=0.0715 f1m=0.0742 zero=328
+  [p512-256     wd=0.1    do=0.7  | ood_test] acc=0.1006 bal=0.0634 f1m=0.0632 zero=359
+      训练集 acc=0.1786  gap=0.0780
+
+==============================================================================
+    norm     proj    split  n_samples  train_acc      acc  balanced_acc  f1_macro  acc_avg_exp  acc_worst_exp  n_zero_recall  proj_dim  proj_aniso  proj_cos_mean  proj_knn1
+imagenet p512-256  id_test      26018   0.468714 0.115881      0.085970  0.089102     0.115922       0.025349            208       256    0.158208       0.019714   0.089333
+imagenet p512-256 ood_test      22064   0.468714 0.106599      0.077903  0.080450     0.106497       0.021795            248       256    0.158208       0.019714   0.089333
+imagenet p512-256  id_test      26018   0.338420 0.128795      0.093861  0.100063     0.128849       0.022814            205       256    0.148816       0.021646   0.078667
+imagenet p512-256 ood_test      22064   0.338420 0.117114      0.084328  0.089104     0.116998       0.023718            236       256    0.148816       0.021646   0.078667
+imagenet p512-256  id_test      26018   0.180913 0.108233      0.070449  0.076498     0.108288       0.017744            311       256    0.168723       0.042523   0.073333
+imagenet p512-256 ood_test      22064   0.180913 0.100027      0.062913  0.066659     0.099922       0.019872            353       256    0.168723       0.042523   0.073333
+imagenet p512-256  id_test      26018   0.439965 0.119379      0.088622  0.091106     0.119424       0.021546            182       256    0.190348       0.026738   0.088000
+imagenet p512-256 ood_test      22064   0.439965 0.105557      0.077374  0.078229     0.105457       0.016667            248       256    0.190348       0.026738   0.088000
+imagenet p512-256  id_test      26018   0.260627 0.116881      0.082649  0.084935     0.116930       0.019011            234       256    0.151623       0.020135   0.074000
+imagenet p512-256 ood_test      22064   0.260627 0.106962      0.072458  0.072414     0.106861       0.028205            285       256    0.151623       0.020135   0.074000
+imagenet p512-256  id_test      26018   0.178569 0.110654      0.071468  0.074231     0.110704       0.017744            328       256    0.163432       0.031270   0.058000
+imagenet p512-256 ood_test      22064   0.178569 0.100616      0.063390  0.063239     0.100513       0.022436            359       256    0.163432       0.031270   0.058000
+==============================================================================
+-> exp/rxrx1/baseline/01_probing/results/probe_matrix.csv
+-> exp/rxrx1/baseline/01_probing/results/probe_matrix.md
+总耗时 9.6 分钟

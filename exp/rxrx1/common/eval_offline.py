@@ -87,13 +87,14 @@ def build_model(model_name: str, num_classes: int, pretrained: bool = False):
       Resnet18F  -> 同上（但 head 输入 512d 特征）
       Resnet18FL -> ResNetCls(ResNet, LinearHead)          键: resnet.*, clsmodel.linear.*
       Resnet50FL -> 同上，但 backbone 为 Bottleneck[3,4,6,3]（2048d 特征）
+      DinoV3S/B/L-> DinoV3Cls(timm ViT + nn.Linear)        键: backbone.*, head.*
     """
     # 惰性导入：本模块在无 JODA 时仍可 import；真正建模型时才把仓库自带的
     # JODA/src 加入 sys.path —— 调用方不需要额外设置 PYTHONPATH=JODA/src。
     joda_src = REPO_ROOT / "JODA" / "src"
     if str(joda_src) not in sys.path:
         sys.path.insert(0, str(joda_src))
-    from joda_al.models import torchResnet  # noqa: E402
+    from joda_al.models import torchResnet, dinov3  # noqa: E402
 
     factory = {
         "Resnet18T": lambda: torchResnet.ResNet18(
@@ -107,6 +108,13 @@ def build_model(model_name: str, num_classes: int, pretrained: bool = False):
         "Resnet34": lambda: torchResnet.ResNet34(
             num_classes=num_classes, pretrained=pretrained, progress=False),
     }
+    # DINOv3：离线评测只重建结构再载入 checkpoint，**不要**触发预训练下载
+    # （pretrained=False 避免无网环境下卡在 HF 请求）。
+    for _variant in dinov3.DINOV3_VARIANTS:
+        factory[_variant] = (
+            lambda v=_variant: getattr(dinov3, v)(
+                num_classes=num_classes, pretrained=False,
+                freeze_backbone=True, progress=False))
     if model_name not in factory:
         raise NotImplementedError(f"离线评测不支持的模型: {model_name}")
     return factory[model_name]()

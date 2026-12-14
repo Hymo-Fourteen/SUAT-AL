@@ -376,16 +376,23 @@ def build_pool_and_splits(
 
 
 def feature_sizes(sample_size: int = DEFAULT_SAMPLE_SIZE) -> Dict[str, List[int]]:
-    """torchvision ResNet 在 256px 输入下 4 个 stage 的**空间尺寸**。
+    """各 backbone 在给定输入下的**4 个特征图空间尺寸**。
 
     供 `GenericLossNet`（``AvgPool2d(f_size)``）使用。注意 ``Joda`` 不属于
     `LOSS_MODULE_METHODS`（``['lloss']``），所以该字段在当前主实验中并不会被读取，
     填上只是为了未来对比 ``lloss`` 时不至于缺键。
+
+    两类结构必须分开处理：
+
+    * **CNN**（ResNet 系）：4 个 stage 尺寸递减 ``size/4, /8, /16, /32``
+    * **ViT**（DINOv3）：patch=16，**单一尺度**，只有 ``size/16``；
+      这里重复 4 次以保持「每模型 4 个尺寸」的形状契约
     """
     size = int(sample_size)
-    spatial = [size // 4, size // 8, size // 16, size // 32]
-    return {
-        model: list(spatial)
+    cnn_spatial = [size // 4, size // 8, size // 16, size // 32]
+    vit_spatial = [size // 16] * 4  # DINOv3 patch=16，无金字塔
+    out = {
+        model: list(cnn_spatial)
         for model in (
             "Resnet18",
             "Resnet18T",
@@ -396,6 +403,9 @@ def feature_sizes(sample_size: int = DEFAULT_SAMPLE_SIZE) -> Dict[str, List[int]
             "Resnet50FL",
         )
     }
+    out.update({model: list(vit_spatial)
+                for model in ("DinoV3S", "DinoV3B", "DinoV3L")})
+    return out
 
 
 def load_rxrx1(

@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from typing import Dict, Any, Optional
 
 from joda_al.models import custom_models as resnet, torchResnet
+from joda_al.models import dinov3 as dino_backbones
 from joda_al.models.model_lib import EnsembleModel
 from joda_al.models.query_models.query_models import GenericLossNet
 from joda_al.utils.method_utils import is_loss_learning, is_method_of
@@ -172,6 +173,24 @@ def classification_model_factory(
         task_model = torchResnet.ResNet50FL(
             num_classes=dataset_config["num_classes"],
             pretrained=training_config["pretrained"],
+            progress=True,
+        )
+    elif training_config["model"] in dino_backbones.DINOV3_VARIANTS:
+        # DINOv3 (ViT/16) + 单层线性头。
+        #
+        # 冻结开关的来源优先级：
+        #   1. model_configuration.freeze_backbone（写进 run 配置，最明确）
+        #   2. training_config.freeze_backbone
+        #   3. 默认 True —— JODA 的 AL 每轮从零重训 200 epoch，
+        #      ViT 全量微调在该预算下不可行（单 seed 9 轮需数周）。
+        #      阶段一 baseline 用“冻结特征 + 线性头”的线性探针形态。
+        model_cfg = training_config.get("model_configuration", {}) or {}
+        freeze = model_cfg.get("freeze_backbone",
+                              training_config.get("freeze_backbone", True))
+        task_model = getattr(dino_backbones, training_config["model"])(
+            num_classes=dataset_config["num_classes"],
+            pretrained=training_config["pretrained"],
+            freeze_backbone=bool(freeze),
             progress=True,
         )
     elif training_config["model"] == "Resnet18Cls":

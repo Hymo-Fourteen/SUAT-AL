@@ -52,6 +52,11 @@ DATA_DIR = REPO_ROOT / "data" / "wilds" / "rxrx1_v1.0"
 # 方法名 -> JODA 的 method_type（须与 Selection_Methods 注册表一致）
 METHODS = {
     "Joda": "Joda",
+    # JodaLite = JODA 去掉 NAC 特征增强，只保留 energy 排序 + Eq.(4) 类平衡。
+    # 原因：NAC 依赖 get_layer_output_nac 的三处 CNN 假设（硬编码层名、
+    # 只处理 4D 张量、sig_alpha 只认 cifar10/100/imagenet），在 ViT 上跑不通。
+    # 详见 JODA/src/joda_al/Selection_Methods/Coverage_Based_Methods/energy_balance.py
+    "JodaLite": "JodaLite",
     "Random": "Random",
     "Ent": "LogitEntropy",
     "Badge": "Badge",
@@ -74,11 +79,17 @@ def parse_args():
     ap.add_argument("--seed", type=int, default=0, help="JODA 运行 seed（选择/训练的 RNG）")
     ap.add_argument("--tag", default=None,
                     help="实验目录名；默认 exp1_<method>_<smoke|scheme>_s<seed>")
-    ap.add_argument("--model", default="Resnet50FL",
-                    help="模型（默认 Resnet50FL：torchvision 风格 ResNet50 + 单层线性头 2048->C）。"
-                         "WILDS 的 RxRx1 基准用 ResNet50，故默认对齐到 50；"
+    ap.add_argument("--model", default="DinoV3B",
+                    help="模型（默认 DinoV3B：冻结的 DINOv3 ViT-B/16 + 单层线性头）。"
+                         "可选 DinoV3S / DinoV3L / Resnet50FL / Resnet18FL；"
                          "历史 ResNet18 结果用 --model Resnet18FL 复现。"
                          "换模型前先跑 scripts/check_model.py 自检")
+    ap.add_argument("--freeze-backbone", dest="freeze_backbone", action="store_true",
+                    default=True,
+                    help="DINOv3 专用：冻结 ViT，只训线性头（默认开启）")
+    ap.add_argument("--no-freeze-backbone", dest="freeze_backbone",
+                    action="store_false",
+                    help="DINOv3 专用：解冻 ViT 全量微调（代价极高，一般不用于 AL 循环）")
     ap.add_argument("--cycles", type=int, default=None)
     ap.add_argument("--query-size", type=int, default=None)
     ap.add_argument("--num-epochs", type=int, default=None)
@@ -120,7 +131,12 @@ def _model_tag(model: str) -> str:
     ResNet-50 的跑写进了 ResNet-18 的 tag）。
     """
     m = model.lower()
-    return "r" + m[len("resnet"):] if m.startswith("resnet") else m
+    if m.startswith("resnet"):
+        return "r" + m[len("resnet"):]
+    if m.startswith("dinov3"):
+        # DinoV3B -> dv3b（保留尺寸字母，便于与 dv3s/dv3l 区分）
+        return "d" + m[len("dino"):]
+    return m
 
 
 def build_config(args) -> dict:
@@ -233,7 +249,12 @@ def build_config(args) -> dict:
         # 时 training_config 的默认值 "lloss" 会遮蔽真值（见 exp2 notes §5.1）。
         "method_type": METHODS[args.method],
         "model": args.model,
-        "model_configuration": {"do_ratio": 0.0},
+        "model_configuration": {
+            "do_ratio": 0.0,
+            # DINOv3 专用：冻结 ViT backbone，只训练线性头。
+            # 非 DINOv3 模型会忽略该键（工厂函数不接受它）。
+            "freeze_backbone": bool(args.freeze_backbone),
+        },
         "pretrained": bool(args.pretrained),
         "pretrained_backbone": False,
         "num_epochs": num_epochs,

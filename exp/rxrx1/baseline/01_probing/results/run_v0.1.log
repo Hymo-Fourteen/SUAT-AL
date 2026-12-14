@@ -1,0 +1,133 @@
+==============================================================================
+01 · Probing — 冻结特征线性探针
+==============================================================================
+device=cuda  model=DinoV3B
+InD 类别数=696（source: exp/rxrx1/baseline/configs/ind696.json）
+metadata 行数=125510  splits={'pool': 40612, 'id_test': 40612, 'ood_val': 9854, 'ood_test': 34432}
+  pool      样本= 26018  experiment=33
+  id_test   样本= 26018  experiment=33
+  ood_test  样本= 22064  experiment=14
+
+加载 backbone（冻结）…
+  embDim=768  可训练参数=535224
+
+[imagenet] 提取 pool 特征 …
+[rxrx1] memmap：命中 26018/26018 条文件记录（MemmapCache(n=125510, 24.68 GB, built=2026-10-20T15:50:35.582379+00:00)）
+      2560/26018 (41 img/s)
+      5120/26018 (41 img/s)
+      7680/26018 (41 img/s)
+      10240/26018 (42 img/s)
+      12800/26018 (42 img/s)
+      15360/26018 (42 img/s)
+      17920/26018 (42 img/s)
+      20480/26018 (42 img/s)
+      23040/26018 (42 img/s)
+      25600/26018 (42 img/s)
+      26018/26018 (43 img/s)
+      -> imagenet_pool.npz  X=(26018, 768)  特征 std=0.3852
+
+[imagenet] 提取 id_test 特征 …
+[rxrx1] memmap：命中 26018/26018 条文件记录（MemmapCache(n=125510, 24.68 GB, built=2026-10-20T15:50:35.582379+00:00)）
+      2560/26018 (49 img/s)
+      5120/26018 (50 img/s)
+      7680/26018 (50 img/s)
+      10240/26018 (50 img/s)
+      12800/26018 (50 img/s)
+      15360/26018 (50 img/s)
+      17920/26018 (50 img/s)
+      20480/26018 (50 img/s)
+      23040/26018 (50 img/s)
+      25600/26018 (50 img/s)
+      26018/26018 (50 img/s)
+      -> imagenet_id_test.npz  X=(26018, 768)  特征 std=0.3853
+
+[imagenet] 提取 ood_test 特征 …
+[rxrx1] memmap：命中 22064/22064 条文件记录（MemmapCache(n=125510, 24.68 GB, built=2026-10-20T15:50:35.582379+00:00)）
+      2560/22064 (50 img/s)
+      5120/22064 (50 img/s)
+      7680/22064 (50 img/s)
+      10240/22064 (50 img/s)
+      12800/22064 (50 img/s)
+      15360/22064 (50 img/s)
+      17920/22064 (50 img/s)
+      20480/22064 (50 img/s)
+      22064/22064 (49 img/s)
+      -> imagenet_ood_test.npz  X=(22064, 768)  特征 std=0.3859
+
+[imagenet] 训练线性探针：X=(26018, 768) C=696 epochs=50 lr=0.001
+      epoch   1/50  loss=6.5243  train_acc=0.0061
+      epoch  10/50  loss=6.3420  train_acc=0.0251
+      epoch  20/50  loss=6.2924  train_acc=0.0298
+      epoch  30/50  loss=6.2706  train_acc=0.0329
+      epoch  40/50  loss=6.2597  train_acc=0.0331
+      epoch  50/50  loss=6.2534  train_acc=0.0337
+  [imagenet | id_test] acc=0.0325 bal=0.0091 f1m=0.0023 avg_exp=0.0325 worst_exp=0.0089 zero_recall=666
+      参考(训练集自身) acc=0.0347 bal=0.0097
+  [imagenet | ood_test] acc=0.0333 bal=0.0091 f1m=0.0024 avg_exp=0.0332 worst_exp=0.0120 zero_recall=666
+      参考(训练集自身) acc=0.0347 bal=0.0097
+
+[instance] 提取 pool 特征 …
+[rxrx1] memmap：命中 26018/26018 条文件记录（MemmapCache(n=125510, 24.68 GB, built=2026-10-20T15:50:35.582379+00:00)）
+      2560/26018 (42 img/s)
+      5120/26018 (42 img/s)
+      7680/26018 (42 img/s)
+      10240/26018 (42 img/s)
+      12800/26018 (42 img/s)
+      15360/26018 (42 img/s)
+      17920/26018 (42 img/s)
+      20480/26018 (42 img/s)
+      23040/26018 (42 img/s)
+      25600/26018 (42 img/s)
+      26018/26018 (42 img/s)
+      -> instance_pool.npz  X=(26018, 768)  特征 std=0.3704
+
+[instance] 提取 id_test 特征 …
+[rxrx1] memmap：命中 26018/26018 条文件记录（MemmapCache(n=125510, 24.68 GB, built=2026-10-20T15:50:35.582379+00:00)）
+      2560/26018 (42 img/s)
+      5120/26018 (42 img/s)
+      7680/26018 (42 img/s)
+      10240/26018 (42 img/s)
+      12800/26018 (42 img/s)
+      15360/26018 (42 img/s)
+      17920/26018 (42 img/s)
+      20480/26018 (42 img/s)
+      23040/26018 (42 img/s)
+      25600/26018 (42 img/s)
+      26018/26018 (42 img/s)
+      -> instance_id_test.npz  X=(26018, 768)  特征 std=0.3710
+
+[instance] 提取 ood_test 特征 …
+[rxrx1] memmap：命中 22064/22064 条文件记录（MemmapCache(n=125510, 24.68 GB, built=2026-10-20T15:50:35.582379+00:00)）
+      2560/22064 (42 img/s)
+      5120/22064 (42 img/s)
+      7680/22064 (42 img/s)
+      10240/22064 (42 img/s)
+      12800/22064 (42 img/s)
+      15360/22064 (42 img/s)
+      17920/22064 (42 img/s)
+      20480/22064 (42 img/s)
+      22064/22064 (42 img/s)
+      -> instance_ood_test.npz  X=(22064, 768)  特征 std=0.3704
+
+[instance] 训练线性探针：X=(26018, 768) C=696 epochs=50 lr=0.001
+      epoch   1/50  loss=6.5245  train_acc=0.0065
+      epoch  10/50  loss=6.3515  train_acc=0.0269
+      epoch  20/50  loss=6.3076  train_acc=0.0319
+      epoch  30/50  loss=6.2888  train_acc=0.0339
+      epoch  40/50  loss=6.2795  train_acc=0.0336
+      epoch  50/50  loss=6.2741  train_acc=0.0346
+  [instance | id_test] acc=0.0312 bal=0.0087 f1m=0.0021 avg_exp=0.0313 worst_exp=0.0076 zero_recall=665
+      参考(训练集自身) acc=0.0349 bal=0.0097
+  [instance | ood_test] acc=0.0325 bal=0.0088 f1m=0.0023 avg_exp=0.0325 worst_exp=0.0101 zero_recall=666
+      参考(训练集自身) acc=0.0349 bal=0.0097
+
+==============================================================================
+    norm    split  n_samples      acc  balanced_acc  f1_macro  acc_avg_exp  acc_worst_exp  n_zero_recall  recall_median
+imagenet  id_test      26018 0.032516      0.009076  0.002319     0.032526       0.008861            666            0.0
+imagenet ood_test      22064 0.033267      0.009050  0.002428     0.033237       0.012041            666            0.0
+instance  id_test      26018 0.031248      0.008730  0.002144     0.031258       0.007595            665            0.0
+instance ood_test      22064 0.032496      0.008841  0.002314     0.032467       0.010139            666            0.0
+==============================================================================
+-> exp/rxrx1/baseline/01_probing/results/probe_matrix.csv
+-> exp/rxrx1/baseline/01_probing/results/probe_matrix.md
+总耗时 58.1 分钟

@@ -1,0 +1,36 @@
+
+===== norm = imagenet =====
+  train_site1=(40612, 768)  val=(9854, 768)  每类样本 min=29 max=153
+  [s0] best_epoch=80 val=0.0492 train=0.0913 (1.5 min)
+       test        top1_micro_all=0.0892 top1_micro_ind=0.1039 recall_macro_all=0.0678 top1_exp_worst_all=0.0180
+       train_site2 top1_micro_all=0.1025 top1_micro_ind=0.1194 recall_macro_all=0.0791 top1_exp_worst_all=0.0195
+  [s1] best_epoch=60 val=0.0485 train=0.0876 (1.2 min)
+       test        top1_micro_all=0.0852 top1_micro_ind=0.1004 recall_macro_all=0.0647 top1_exp_worst_all=0.0176
+       train_site2 top1_micro_all=0.0954 top1_micro_ind=0.1123 recall_macro_all=0.0730 top1_exp_worst_all=0.0114
+
+===== norm = instance =====
+  train_site1=(40612, 768)  val=(9854, 768)  每类样本 min=29 max=153
+  [s0] best_epoch=100 val=0.0583 train=0.0862 (1.8 min)
+       test        top1_micro_all=0.0805 top1_micro_ind=0.0960 recall_macro_all=0.0588 top1_exp_worst_all=0.0156
+       train_site2 top1_micro_all=0.0913 top1_micro_ind=0.1072 recall_macro_all=0.0693 top1_exp_worst_all=0.0154
+  [s1] best_epoch=145 val=0.0614 train=0.0879 (2.6 min)
+       test        top1_micro_all=0.0880 top1_micro_ind=0.1034 recall_macro_all=0.0661 top1_exp_worst_all=0.0193
+       train_site2 top1_micro_all=0.0964 top1_micro_ind=0.1110 recall_macro_all=0.0749 top1_exp_worst_all=0.0170
+
+===== norm = dataset =====
+  train_site1=(40612, 768)  val=(9854, 768)  每类样本 min=29 max=153
+  [s0] best_epoch=80 val=0.0471 train=0.0825 (1.5 min)
+       test        top1_micro_all=0.0846 top1_micro_ind=0.0983 recall_macro_all=0.0637 top1_exp_worst_all=0.0176
+       train_site2 top1_micro_all=0.0923 top1_micro_ind=0.1088 recall_macro_all=0.0708 top1_exp_worst_all=0.0195
+  [s1] best_epoch=65 val=0.0459 train=0.0852 (1.3 min)
+       test        top1_micro_all=0.0788 top1_micro_ind=0.0932 recall_macro_all=0.0577 top1_exp_worst_all=0.0152
+       train_site2 top1_micro_all=0.0899 top1_micro_ind=0.1088 recall_macro_all=0.0671 top1_exp_worst_all=0.0146
+
+[小计] `test/top1_micro_all`（跨 seed 均值）
+  imagenet    8.72%
+  instance    8.43%
+  dataset     8.17%
+
+-> /home/yuxuan/my_project/SUAT-AL/exp/rxrx1/baseline/feature_extraction/norm_compare.csv  (12 行)
+   下一步（只读 CSV，不重训）：
+     python exp/rxrx1/baseline/feature_extraction/scripts/decide_norms.py

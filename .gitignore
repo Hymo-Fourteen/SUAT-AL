@@ -31,3 +31,8 @@ JODA/experiments/
 # === 其他文档/笔记 ===
 JODA代码库理解/
 Joint_Out_of_Distribution_Filtering_and_Data_Discovery_Active_Learning/
+
+# === RxRx1 特征缓存与检查点（可再生的大文件，不入库）===
+exp/rxrx1/baseline/**/results/features/
+exp/rxrx1/baseline/feature_extraction/features/
+exp/rxrx1/baseline/feature_extraction/checkpoints/

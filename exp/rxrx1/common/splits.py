@@ -6,8 +6,18 @@
 设计要点（与 `protocol.md` §3.1–3.3 对应）：
 
 * WILDS 官方 split 由 `metadata.csv` 的 `dataset` 列给出（train / val / test），
-  其内部再用 `site` 列区分同分布与域偏移：``train`` 的 site 1 是 AL 池，
-  site 2 是同分布测试集。这一点 `dataset` 列本身并不体现，必须显式派生。
+  而 `site` 列区分同一批孔的**两个成像视野**（每个 well 恰好 2 张）。
+
+  ⚠️ **重要（2026-12-13 核实）**：`train` 里 `site==1` 与 `site==2` 的
+  **well_id 集合完全相同**（均为 40,612 个），配对后 `sirna_id` 一致率 100%。
+  也就是说 `site==2` 不是独立测试集，而是**同一批孔的另一视野**，
+  共享染色批次 / 细胞密度 / 板位置。因此它只能作 seen-well 上界探针，
+  **不得**用于主张泛化。真正的泛化口径是 `test`（14 个留出 experiment）。
+
+* 规范 split 名（见 `exp/rxrx1/baseline/METRICS.md` §1.1）：
+  ``train_site1`` / ``train_site2`` / ``val`` / ``test`` / ``train_all``。
+  旧名（``pool`` / ``id_test`` / ``ood_val`` / ``ood_test``）保留为**别名**，
+  以便 2026-10 的脚本继续可用；新代码请一律使用规范名。
 * 类别角色分两族（`protocol.md` §3.2）：
   - ``B<ratio>``（主设定）：比例作用在 1,108 个 treatment 类上，31 个控制类
     （30 正控 + ``EMPTY`` 负控）固定放入 InD。
@@ -38,13 +48,29 @@ CONTROL_IDS: List[int] = list(range(N_TREATMENT, N_CLASSES))  # 1108..1138
 NEGATIVE_CONTROL_ID = 1138  # sirna == "EMPTY"
 POSITIVE_CONTROL_IDS: List[int] = list(range(1108, 1138))
 
-# 派生 split 名 -> (dataset 列取值, site 列取值或 None)
+# 规范 split 名 -> (dataset 列取值, site 列取值或 None)
+# ！注意 train_site1 与 train_site2 共享同一批 40,612 个 well（见模块 docstring）
 SPLIT_RULES: Dict[str, tuple] = {
-    "pool": ("train", 1),  # AL 池，40,612 张
-    "id_test": ("train", 2),  # 同分布测试集，40,612 张
-    "ood_val": ("val", None),  # 域偏移验证，9,854 张（4 个实验批次为 OOD）
-    "ood_test": ("test", None),  # 域偏移测试，34,432 张（14 个实验批次为 OOD）
+    "train_site1": ("train", 1),   # 40,612 张（33 exp × site1）
+    "train_site2": ("train", 2),   # 40,612 张（同 40,612 孔的另一视野，⚠️ 泄漏）
+    "val": ("val", None),          # 9,854 张（4 个留出 experiment，两 site 都在）
+    "test": ("test", None),        # 34,432 张（14 个留出 experiment，两 site 都在）
+    "train_all": ("train", None),  # 81,224 张（33 exp × 两 site）
 }
+
+# 旧名 -> 规范名。仅用于兼容 2026-10 的 exp1_osal / exp2 脚本。
+LEGACY_SPLIT_ALIASES: Dict[str, str] = {
+    "pool": "train_site1",
+    "id_test": "train_site2",
+    "ood_val": "val",
+    "ood_test": "test",
+}
+
+# 主评测 / 早停 / 训练池的规范名（新代码用这三个常量，别写字符串）
+SPLIT_EVAL = "test"
+SPLIT_VAL = "val"
+SPLIT_POOL = "train_site1"
+SPLIT_TRAIN_ALL = "train_all"
 
 IMAGE_REL_TEMPLATE = "images/{experiment}/Plate{plate}/{well}_s{site}.png"
 
@@ -88,14 +114,36 @@ def class_table(meta: pd.DataFrame) -> pd.DataFrame:
     return table
 
 
-def split_indices(meta: pd.DataFrame) -> Dict[str, Sequence[int]]:
-    """按 WILDS 规则派生 4 个 split 的行索引。"""
+def canonical_split(name: str) -> str:
+    """旧名 -> 规范名；已是规范名则原样返回。未知名抛错。"""
+    if name in SPLIT_RULES:
+        return name
+    if name in LEGACY_SPLIT_ALIASES:
+        return LEGACY_SPLIT_ALIASES[name]
+    raise KeyError(
+        f"未知 split {name!r}；可用: {sorted(SPLIT_RULES)}（别名: {sorted(LEGACY_SPLIT_ALIASES)}）"
+    )
+
+
+def split_indices(
+    meta: pd.DataFrame, *, include_legacy: bool = True
+) -> Dict[str, Sequence[int]]:
+    """按 WILDS 规则派生 split 的行索引。
+
+    返回的键包含**规范名**（``train_site1`` / ``train_site2`` / ``val`` /
+    ``test`` / ``train_all``）；``include_legacy=True`` 时额外附带旧名别名
+    （``pool`` / ``id_test`` / ``ood_val`` / ``ood_test``），供 2026-10 的
+    旧脚本继续工作。新代码请只用规范名。
+    """
     out: Dict[str, Sequence[int]] = {}
     for name, (dataset_value, site_value) in SPLIT_RULES.items():
         mask = meta["dataset"] == dataset_value
         if site_value is not None:
             mask &= meta["site"] == site_value
         out[name] = meta.index[mask]
+    if include_legacy:
+        for old, new in LEGACY_SPLIT_ALIASES.items():
+            out.setdefault(old, out[new])
     return out
 
 
